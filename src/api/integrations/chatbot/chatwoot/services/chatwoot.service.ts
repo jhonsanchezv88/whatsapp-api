@@ -1145,6 +1145,15 @@ export class ChatwootService {
     return findByName;
   }
 
+  // LOGICFY: a message the business typed in WhatsApp itself (the phone app, WhatsApp Web or
+  // desktop) reaches Chatwoot through this integration, which authenticates with the logicfy
+  // AI bot user's token, so Chatwoot showed it as written by the AI. `logicfy_whatsapp_app`
+  // lets the Chatwoot UI draw it as a WhatsApp-app message. Display only: logicfy's backend
+  // tells a human reply from an AI echo by the WAID source_id, not by this attribute.
+  private whatsappAppAttributes(typedInWhatsappApp: boolean): { logicfy_whatsapp_app?: true } {
+    return typedInWhatsappApp ? { logicfy_whatsapp_app: true } : {};
+  }
+
   public async createMessage(
     instance: InstanceDto,
     conversationId: number,
@@ -1159,6 +1168,7 @@ export class ChatwootService {
     messageBody?: any,
     sourceId?: string,
     quotedMsg?: MessageModel,
+    typedInWhatsappApp = false,
   ) {
     const client = await this.clientCw(instance);
 
@@ -1183,6 +1193,7 @@ export class ChatwootService {
         content_attributes: {
           ...replyToIds,
           ...this.getAdReferral(messageBody),
+          ...this.whatsappAppAttributes(typedInWhatsappApp),
         },
         source_reply_id: sourceReplyId ? sourceReplyId.toString() : null,
       },
@@ -1286,6 +1297,7 @@ export class ChatwootService {
     messageBody?: any,
     sourceId?: string,
     quotedMsg?: MessageModel,
+    typedInWhatsappApp = false,
   ) {
     if (sourceId && this.isImportHistoryAvailable()) {
       const messageAlreadySaved = await chatwootImport.getExistingSourceIds([sourceId], conversationId);
@@ -1308,17 +1320,21 @@ export class ChatwootService {
 
     const sourceReplyId = quotedMsg?.chatwootMessageId || null;
 
+    const contentAttributes: Record<string, unknown> = {};
+
     if (messageBody && instance) {
       const replyToIds = await this.getReplyToIds(messageBody, instance);
       const adReferral = this.getAdReferral(messageBody);
 
       if (replyToIds.in_reply_to || replyToIds.in_reply_to_external_id || adReferral.referral) {
-        const content = JSON.stringify({
-          ...replyToIds,
-          ...adReferral,
-        });
-        data.append('content_attributes', content);
+        Object.assign(contentAttributes, replyToIds, adReferral);
       }
+    }
+
+    Object.assign(contentAttributes, this.whatsappAppAttributes(typedInWhatsappApp));
+
+    if (Object.keys(contentAttributes).length > 0) {
+      data.append('content_attributes', JSON.stringify(contentAttributes));
     }
 
     if (sourceReplyId) {
@@ -2398,6 +2414,11 @@ export class ChatwootService {
       }
 
       if (event === 'messages.upsert' || event === 'send.message') {
+        // LOGICFY: Baileys runs with emitOwnEvents: false, so a fromMe messages.upsert never
+        // comes from this instance's own sends (the AI's, or replies typed in Chatwoot): it
+        // was typed in WhatsApp on the phone, WhatsApp Web or desktop. Those arrive as
+        // event 'send.message' or not at all. See whatsappAppAttributes().
+        const typedInWhatsappApp = event === 'messages.upsert' && body?.key?.fromMe === true;
         this.logger.info(`[${event}] New message received - Instance: ${messageLogSummary(body)}`);
         if (body.key.remoteJid === 'status@broadcast') {
           return;
@@ -2545,6 +2566,7 @@ export class ChatwootService {
               body,
               'WAID:' + body.key.id,
               quotedMsg,
+              typedInWhatsappApp,
             );
 
             if (!send) {
@@ -2564,6 +2586,7 @@ export class ChatwootService {
               body,
               'WAID:' + body.key.id,
               quotedMsg,
+              typedInWhatsappApp,
             );
 
             if (!send) {
@@ -2589,6 +2612,7 @@ export class ChatwootService {
               },
               'WAID:' + body.key.id,
               quotedMsg,
+              typedInWhatsappApp,
             );
             if (!send) {
               this.logger.warn('message not sent');
@@ -2634,6 +2658,7 @@ export class ChatwootService {
                 body,
                 'WAID:' + body.key.id,
                 quotedMsg,
+                typedInWhatsappApp,
               );
               if (!send) this.logger.warn('message not sent');
             } else {
@@ -2689,6 +2714,8 @@ export class ChatwootService {
             instance,
             body,
             'WAID:' + body.key.id,
+            undefined,
+            typedInWhatsappApp,
           );
 
           if (!send) {
@@ -2725,6 +2752,7 @@ export class ChatwootService {
             body,
             'WAID:' + body.key.id,
             quotedMsg,
+            typedInWhatsappApp,
           );
 
           if (!send) {
@@ -2744,6 +2772,7 @@ export class ChatwootService {
             body,
             'WAID:' + body.key.id,
             quotedMsg,
+            typedInWhatsappApp,
           );
 
           if (!send) {
