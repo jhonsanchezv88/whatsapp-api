@@ -1,6 +1,6 @@
 # Logicfy modifications to Evolution API
 
-_Last updated: 2026-11-07 (re-pairing no longer floods Chatwoot with contact lookups). Previously 2026-11-06 (ack `<status>` stanzas and ignore `@bot` senders to end the 50-minute disconnect loop; libsignal key dumps and decrypt stack traces filtered out of the logs; whole-message logs reduced to a summary). Previously 2026-10-22 (inbox resolved by its webhook URL first, stale `nameInbox` corrected in place; 2026-10-19: name AND `Channel::Api`, wrong-inbox cache entries self-heal). Previously 2026-10-13 (typing presence relayed from Chatwoot typing events), 2026-09-04 (evening). Fork of Evolution API v2.3.7 (`jhonsanchezv88/whatsapp-api`)._
+_Last updated: 2026-11-29 (the "not sent" private note is calm and says when a disconnected line was the cause). Previously 2026-11-07 (re-pairing no longer floods Chatwoot with contact lookups). Previously 2026-11-06 (ack `<status>` stanzas and ignore `@bot` senders to end the 50-minute disconnect loop; libsignal key dumps and decrypt stack traces filtered out of the logs; whole-message logs reduced to a summary). Previously 2026-10-22 (inbox resolved by its webhook URL first, stale `nameInbox` corrected in place; 2026-10-19: name AND `Channel::Api`, wrong-inbox cache entries self-heal). Previously 2026-10-13 (typing presence relayed from Chatwoot typing events), 2026-09-04 (evening). Fork of Evolution API v2.3.7 (`jhonsanchezv88/whatsapp-api`)._
 
 This is the authoritative list of every change this fork carries on top of upstream
 Evolution API. **Read it before merging upstream** — these are the sites that will
@@ -334,3 +334,24 @@ each leg at INFO, all prefixed `MEDIA TIMING:` and marked `LOGICFY:` inline:
 
 Behaviour is unchanged; `audioWhatsapp()` now awaits the send it already returned.
 
+## `chatwoot.service.ts` — `onSendMessageError`: a calm note, and say when the line is down (2026-11-29)
+
+Every failed Chatwoot → WhatsApp send left the private note "🚨 The message could not be sent.
+Please check your connection. {{error}}". On a line that had been disconnected (logicfy's own
+number after it moved to a Cloud API inbox) that read like an emergency about the agent's own
+network, and for any other failure "check your connection" was wrong. The logicfy Chatwoot UI now
+shows a disconnected line before anyone writes (banner, sidebar dot, card tag), but the note stays:
+campaigns, follow-ups, scheduled messages and reminders do not pass through the reply box.
+
+- New `src/utils/sendErrorNote.ts`: `isLineDownError(error, connectionState)` — true when the
+  instance's `connectionStatus.state` is not `open`, or the error says Connection Closed / lost /
+  failure, not connected, Instance not found, or logged out; `sendErrorNote()` returns the key.
+- `onSendMessageError` reads `waMonitor.waInstances[name]?.connectionStatus?.state` (the instance
+  may be gone: Django deletes it on a remote disconnect) and uses `sendErrorNote()`.
+- Translations (`en`, `es`, `pt-BR`): `cw.message.notsent` → "Not sent. {{error}}" (no 🚨);
+  new `cw.message.notsentDisconnected` → "Not sent: this WhatsApp line was disconnected." The
+  "not on WhatsApp" note (`cw.message.numbernotinwhatsapp`) is unchanged.
+- Test: `npx tsx test/sendErrorNote.test.ts`.
+
+**Merging upstream:** keep the `sendErrorNote()` call if upstream rewrites `onSendMessageError`;
+the two keys must exist in every translation file.

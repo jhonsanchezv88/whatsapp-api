@@ -22,7 +22,8 @@
   "cw.contactMessage.contact": "Contato",
   "cw.contactMessage.name": "Nome",
   "cw.contactMessage.number": "Número",
-  "cw.message.notsent": "🚨 Não foi possível enviar a mensagem. Verifique sua conexão. {{error}}",
+  "cw.message.notsent": "Não enviada. {{error}}",
+  "cw.message.notsentDisconnected": "Não enviada: esta linha do WhatsApp foi desconectada.",
   "cw.message.numbernotinwhatsapp": "🚨 A mensagem não foi enviada, pois o contato não é um número válido do WhatsApp.",
   "cw.message.edited": "Mensagem editada"
 }

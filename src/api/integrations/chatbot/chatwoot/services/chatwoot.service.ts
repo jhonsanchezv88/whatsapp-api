@@ -23,6 +23,7 @@ import { Chatwoot as ChatwootModel, Contact as ContactModel, Message as MessageM
 import { createJid } from '@utils/createJid';
 import i18next from '@utils/i18n';
 import { messageLogSummary } from '@utils/logRedaction';
+import { sendErrorNote } from '@utils/sendErrorNote';
 import { sendTelemetry } from '@utils/sendTelemetry';
 import { flattenTemplateMessage } from '@utils/templateMessage';
 import axios from 'axios';
@@ -1558,13 +1559,16 @@ export class ChatwootService {
       return;
     }
 
+    // LOGICFY (2026-11-29): a dead line gets its own calm note, other failures keep their
+    // reason. The instance may already be gone (Django deletes it on a remote disconnect),
+    // in which case its state is unknown and the error text decides.
+    const connectionState = this.waMonitor.waInstances[instance.instanceName]?.connectionStatus?.state;
+    const note = sendErrorNote(error, connectionState);
     client.messages.create({
       accountId: this.provider.accountId,
       conversationId: conversation,
       data: {
-        content: i18next.t('cw.message.notsent', {
-          error: error ? `_${typeof error === 'string' ? error : error?.message || JSON.stringify(error)}_` : '',
-        }),
+        content: i18next.t(note.key, note.options),
         message_type: 'outgoing',
         private: true,
       },
