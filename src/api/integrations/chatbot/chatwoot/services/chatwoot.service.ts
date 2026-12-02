@@ -1,5 +1,5 @@
 import { InstanceDto } from '@api/dto/instance.dto';
-import { Options, Quoted, SendAudioDto, SendMediaDto, SendTextDto } from '@api/dto/sendMessage.dto';
+import { Options, Quoted, SendAudioDto, SendMediaDto, SendStickerDto, SendTextDto } from '@api/dto/sendMessage.dto';
 import { ChatwootDto } from '@api/integrations/chatbot/chatwoot/dto/chatwoot.dto';
 import { postgresClient } from '@api/integrations/chatbot/chatwoot/libs/postgres.client';
 import { chatwootImport } from '@api/integrations/chatbot/chatwoot/utils/chatwoot-import-helper';
@@ -1422,7 +1422,14 @@ export class ChatwootService {
     }
   }
 
-  public async sendAttachment(waInstance: any, number: string, media: any, caption?: string, options?: Options) {
+  public async sendAttachment(
+    waInstance: any,
+    number: string,
+    media: any,
+    caption?: string,
+    options?: Options,
+    asSticker = false,
+  ) {
     try {
       const parsedMedia = path.parse(decodeURIComponent(media));
       let mimeType = mimeTypes.lookup(parsedMedia?.ext) || '';
@@ -1472,6 +1479,27 @@ export class ChatwootService {
         );
 
         return messageSent;
+      }
+
+      // LOGICFY (2026-12-01): Chatwoot marks an outgoing WebP with WhatsApp's sticker format
+      // (512x512, within the sticker sizes, no text) as `content_attributes.is_sticker`
+      // (Chatwoot app/services/logicfy/outgoing_sticker.rb). Send it with the sticker send,
+      // not as a photo, so the customer gets a sticker like from the WhatsApp app.
+      if (asSticker && type === 'image') {
+        const stickerData: SendStickerDto = {
+          number: number,
+          sticker: media,
+          delay: 1200,
+          quoted: options?.quoted,
+        };
+
+        sendTelemetry('/message/sendSticker');
+
+        const stickerSendStart = Date.now();
+        const stickerSent = await waInstance?.mediaSticker(stickerData, null);
+        this.logger.log(`CHATWOOT SEND: sticker sent to ${number} in ${Date.now() - stickerSendStart}ms`);
+
+        return stickerSent;
       }
 
       const documentExtensions = ['.gif', '.svg', '.tiff', '.tif', '.dxf', '.dwg'];
@@ -1796,6 +1824,8 @@ export class ChatwootService {
                 attachment.data_url,
                 formatText,
                 options,
+                // LOGICFY: a sticker is one attachment with no text (see sendAttachment)
+                body?.content_attributes?.is_sticker === true && message.attachments.length === 1,
               );
               this.logger.info(
                 `CHATWOOT SEND: attachment sent to ${chatId} in ${Date.now() - attachmentSendStart}ms (msg=${body.id})`,
