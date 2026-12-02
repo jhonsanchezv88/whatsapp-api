@@ -1496,7 +1496,7 @@ export class ChatwootService {
         sendTelemetry('/message/sendSticker');
 
         const stickerSendStart = Date.now();
-        const stickerSent = await waInstance?.mediaSticker(stickerData, null);
+        const stickerSent = await waInstance?.mediaSticker(stickerData, null, true);
         this.logger.log(`CHATWOOT SEND: sticker sent to ${number} in ${Date.now() - stickerSendStart}ms`);
 
         return stickerSent;
