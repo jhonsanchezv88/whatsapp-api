@@ -3093,7 +3093,9 @@ export class BaileysStartupService extends ChannelStartupService {
     return false;
   }
 
-  public async mediaSticker(data: SendStickerDto, file?: any) {
+  // LOGICFY: isIntegration, like mediaMessage: a sticker sent from Chatwoot must not come back
+  // into Chatwoot as a second message when WhatsApp echoes it (staging #461, 2026-12-01).
+  public async mediaSticker(data: SendStickerDto, file?: any, isIntegration = false) {
     const mediaData: SendStickerDto = { ...data };
 
     if (file) mediaData.sticker = file.buffer.toString('base64');
@@ -3112,6 +3114,7 @@ export class BaileysStartupService extends ChannelStartupService {
         mentionsEveryOne: data?.mentionsEveryOne,
         mentioned: data?.mentioned,
       },
+      isIntegration,
     );
 
     return result;
