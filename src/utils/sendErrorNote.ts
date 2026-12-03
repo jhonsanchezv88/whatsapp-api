@@ -36,6 +36,20 @@ export function isLineDownError(error: unknown, connectionState?: string | null)
   return LINE_DOWN_ERROR.test(errorText(error));
 }
 
+/**
+ * LOGICFY (2026-12-03): text people read never names the software logicfy is built on
+ * (Evolution API, Chatwoot) or the internal instance name, whatever the error says.
+ */
+export function publicErrorText(text: string): string {
+  return text
+    .replace(/\bEvolution\s+API\b[^:]{0,40}?error\s*:\s*/gi, '')
+    .replace(/\bEvolution(\s+API)?\b/gi, 'WhatsApp line')
+    .replace(/\bChatwoot\b/gi, 'logicfy')
+    .replace(/["'“]?\blogicfy-[\w-]+\b["'”]?/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
 /** The i18n key and interpolation for the private note. */
 export function sendErrorNote(
   error: unknown,
@@ -44,6 +58,6 @@ export function sendErrorNote(
   if (isLineDownError(error, connectionState)) {
     return { key: 'cw.message.notsentDisconnected', options: { error: '' } };
   }
-  const text = errorText(error);
+  const text = publicErrorText(errorText(error));
   return { key: 'cw.message.notsent', options: { error: text ? `_${text}_` : '' } };
 }

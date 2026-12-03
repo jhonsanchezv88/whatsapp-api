@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import i18next from '../src/utils/i18n';
-import { isLineDownError, sendErrorNote } from '../src/utils/sendErrorNote';
+import { isLineDownError, publicErrorText, sendErrorNote } from '../src/utils/sendErrorNote';
 
 test('Baileys "Connection Closed" means the line is down', () => {
   assert.equal(isLineDownError(new Error('Connection Closed')), true);
@@ -51,4 +51,12 @@ test('every shipped language has both notes, calm and without the siren', () => 
     assert.ok(other.endsWith('_x_'), `${lng} lost the error detail`);
   }
   assert.equal(i18next.getFixedT('en')('cw.message.notsentDisconnected'), 'Not sent: this WhatsApp line was disconnected.');
+});
+
+test('a note never names Evolution API, Chatwoot or the internal instance (2026-12-03)', () => {
+  assert.equal(publicErrorText('Evolution API error: media too large'), 'media too large');
+  assert.equal(publicErrorText('Chatwoot refused it'), 'logicfy refused it');
+  assert.equal(publicErrorText('The "logicfy-chat-User1-8e2d6a21" instance failed'), 'The instance failed');
+  const note = sendErrorNote(new Error('Evolution API error: media too large'), 'open');
+  assert.deepEqual(note, { key: 'cw.message.notsent', options: { error: '_media too large_' } });
 });
