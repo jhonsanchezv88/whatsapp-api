@@ -1655,6 +1655,13 @@ export class ChatwootService {
         return { message: 'presence' };
       }
 
+      // LOGICFY (2026-12-06): a teammate reacted to a message in the dashboard (Chatwoot's
+      // Logicfy::ReactionSender). Send it from the phone; Chatwoot already shows it.
+      if (body.event === 'logicfy_reaction') {
+        await this.logicfySendReaction(instance, body);
+        return { message: 'reaction' };
+      }
+
       if (
         !body?.conversation ||
         body.private ||
@@ -2196,6 +2203,63 @@ export class ChatwootService {
     return adsMessage;
   }
 
+  // LOGICFY (2026-12-06): WhatsApp reactions. Chatwoot keeps them on the message they react to
+  // (content_attributes.logicfy_reactions); one per side, an empty emoji removes it.
+  private async logicfyStoredMessage(instanceId: string, chatwootMessageId?: number, waMessageId?: string) {
+    if (chatwootMessageId) {
+      const byChatwootId = await this.prismaRepository.message.findFirst({ where: { instanceId, chatwootMessageId } });
+      if (byChatwootId) return byChatwootId;
+    }
+    if (!waMessageId) return null;
+
+    return this.prismaRepository.message.findFirst({
+      where: { instanceId, key: { path: ['id'], equals: waMessageId } },
+    });
+  }
+
+  // A reaction made on WhatsApp: the customer's, or one from the business phone (fromMe).
+  private async logicfyRecordReaction(instance: InstanceDto, body: any, reaction: any) {
+    const instanceId = this.waMonitor.waInstances[instance.instanceName]?.instanceId;
+    const target = await this.prismaRepository.message.findFirst({
+      where: { instanceId, key: { path: ['id'], equals: reaction?.key?.id }, chatwootMessageId: { not: null } },
+    });
+    if (!target?.chatwootMessageId || !target?.chatwootConversationId) {
+      this.logger.info(`[reaction] the reacted message is not in the inbox; dropped`);
+      return;
+    }
+
+    try {
+      await chatwootRequest(this.getClientCwConfig(), {
+        method: 'POST',
+        url: `/api/v1/accounts/${this.provider.accountId}/conversations/${target.chatwootConversationId}/messages/${target.chatwootMessageId}/logicfy_reaction`,
+        body: { emoji: reaction?.text || '', side: body?.key?.fromMe ? 'business' : 'contact', record_only: true },
+      });
+    } catch (error) {
+      this.logger.error(`[reaction] could not record it: ${error?.message || error}`);
+    }
+  }
+
+  // A teammate's reaction from the dashboard. body: { id, source_id ('WAID:<id>'), emoji }.
+  private async logicfySendReaction(instance: InstanceDto, body: any) {
+    const waInstance = this.waMonitor.waInstances[instance.instanceName];
+    if (!waInstance?.client) return;
+
+    const sourceId = typeof body?.source_id === 'string' ? body.source_id : '';
+    const waMessageId = sourceId.startsWith('WAID:') ? sourceId.slice(5) : sourceId;
+    const stored = await this.logicfyStoredMessage(waInstance.instanceId, body?.id, waMessageId || undefined);
+    const key = stored?.key as WAMessageKey | undefined;
+    if (!key?.remoteJid || !key?.id) {
+      this.logger.warn(`[reaction] message ${body?.id} not found on this line; not sent`);
+      return;
+    }
+
+    try {
+      await waInstance.client.sendMessage(key.remoteJid, { react: { text: body?.emoji || '', key } });
+    } catch (error) {
+      this.logger.error(`[reaction] could not send it: ${error?.message || error}`);
+    }
+  }
+
   private getReactionMessage(msg: any) {
     interface ReactionMessage {
       key: {
@@ -2511,6 +2575,14 @@ export class ChatwootService {
 
         if (!bodyMessage && !isMedia && !reactionMessage && !isInteractiveButtonMessage) {
           this.logger.warn('no body message found');
+          return;
+        }
+
+        // LOGICFY (2026-12-06): a reaction is kept on the message it reacts to (Chatwoot's
+        // Logicfy::MessageReactions), never posted as a message: logicfy's AI must not answer a 👍,
+        // and a reaction must not open a conversation.
+        if (reactionMessage) {
+          await this.logicfyRecordReaction(instance, body, reactionMessage);
           return;
         }
 
