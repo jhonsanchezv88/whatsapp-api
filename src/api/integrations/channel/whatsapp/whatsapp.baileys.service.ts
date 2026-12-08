@@ -143,11 +143,12 @@ import { createHash } from 'crypto';
 import EventEmitter2 from 'eventemitter2';
 import ffmpeg from 'fluent-ffmpeg';
 import FormData from 'form-data';
+import { promises as fsPromises } from 'fs';
 import Long from 'long';
 import mimeTypes from 'mime-types';
 import NodeCache from 'node-cache';
 import cron from 'node-cron';
-import { release } from 'os';
+import { release, tmpdir } from 'os';
 import { join } from 'path';
 import P from 'pino';
 import qrcode, { QRCodeToDataURLOptions } from 'qrcode';
@@ -2867,6 +2868,82 @@ export class BaileysStartupService extends ChannelStartupService {
     return statusSent;
   }
 
+  // LOGICFY (owner, 2026-12-08): videos WhatsApp can't play (QuickTime .mov, webm, mkv, avi…).
+  private needsMp4(mediaMessage: MediaMessage): boolean {
+    const mime = (mediaMessage.mimetype || '').toLowerCase();
+    if (mime === 'video/mp4' || mime === 'video/3gpp') return false;
+    const name = (
+      mediaMessage.fileName ||
+      (isURL(mediaMessage.media) ? mediaMessage.media.split('?')[0] : '') ||
+      ''
+    ).toLowerCase();
+    const ext = name.includes('.') ? name.split('.').pop() : '';
+    if (mime) return mime.startsWith('video/');
+    return !!ext && !['mp4', '3gp', '3gpp'].includes(ext);
+  }
+
+  // LOGICFY (owner, 2026-12-08): H.264 + AAC MP4 at most 1280px on the long side, the moov atom
+  // first (WhatsApp streams it). Temp files, not pipes: a .mov keeps its index at the end.
+  private async convertVideoToMp4(media: string): Promise<Buffer> {
+    const started = Date.now();
+    const dir = await fsPromises.mkdtemp(join(tmpdir(), 'logicfy-video-'));
+    const input = join(dir, 'in');
+    const output = join(dir, 'out.mp4');
+    try {
+      let source: Buffer;
+      if (isURL(media)) {
+        const response = await axios.get(media, { responseType: 'arraybuffer' });
+        source = Buffer.from(response.data);
+      } else {
+        source = Buffer.from(media, 'base64');
+      }
+      await fsPromises.writeFile(input, source);
+      await new Promise<void>((resolve, reject) => {
+        const proc = spawn(ffmpegPath.path, [
+          '-y',
+          '-i',
+          input,
+          '-map',
+          '0:v:0',
+          '-map',
+          '0:a:0?',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '23',
+          '-profile:v',
+          'high',
+          '-pix_fmt',
+          'yuv420p',
+          '-vf',
+          "scale='if(gt(iw,ih),min(1280,iw),-2)':'if(gt(iw,ih),-2,min(1280,ih))'",
+          '-c:a',
+          'aac',
+          '-b:a',
+          '128k',
+          '-movflags',
+          '+faststart',
+          output,
+        ]);
+        let stderr = '';
+        proc.stderr.on('data', (chunk) => {
+          stderr = (stderr + chunk.toString()).slice(-2000);
+        });
+        proc.on('error', reject);
+        proc.on('close', (code) =>
+          code === 0 ? resolve() : reject(new Error(`ffmpeg exited with code ${code}: ${stderr}`)),
+        );
+      });
+      const converted = await fsPromises.readFile(output);
+      this.logger.info(`VIDEO TO MP4: ${source.length} -> ${converted.length} bytes in ${Date.now() - started}ms`);
+      return converted;
+    } finally {
+      await fsPromises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
   private async prepareMediaMessage(mediaMessage: MediaMessage) {
     try {
       const type = mediaMessage.mediatype === 'ptv' ? 'video' : mediaMessage.mediatype;
@@ -2899,6 +2976,13 @@ export class BaileysStartupService extends ChannelStartupService {
         mediaInput = await sharp(imageBuffer).jpeg().toBuffer();
         mediaMessage.fileName ??= 'image.jpg';
         mediaMessage.mimetype = 'image/jpeg';
+      } else if (mediaMessage.mediatype === 'video' && this.needsMp4(mediaMessage)) {
+        // LOGICFY (owner, 2026-12-08): WhatsApp only plays MP4/3GP. An iPhone camera video is a
+        // QuickTime .MOV: sent as it was, WhatsApp accepted it and the phone never showed it.
+        // It is converted to H.264/AAC MP4 first.
+        mediaInput = await this.convertVideoToMp4(mediaMessage.media);
+        mediaMessage.fileName = (mediaMessage.fileName || 'video').replace(/\.[^.]+$/, '') + '.mp4';
+        mediaMessage.mimetype = 'video/mp4';
       } else {
         mediaInput = isURL(mediaMessage.media)
           ? { url: mediaMessage.media }
