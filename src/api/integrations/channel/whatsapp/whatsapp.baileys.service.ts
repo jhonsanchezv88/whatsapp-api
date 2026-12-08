@@ -2153,9 +2153,16 @@ export class BaileysStartupService extends ChannelStartupService {
       // well under a second.
       const profilePictureUrl = await this.client.profilePictureUrl(jid, 'image', PROFILE_PICTURE_TIMEOUT_MS);
 
-      return { wuid: jid, profilePictureUrl };
-    } catch {
-      return { wuid: jid, profilePictureUrl: null };
+      return { wuid: jid, profilePictureUrl, lookupFailed: false };
+    } catch (error) {
+      // LOGICFY (2026-12-08): "no picture" and "could not ask" both used to come back as
+      // null, and the Chatwoot integration read null as "the customer removed their
+      // picture" and cleared the avatar. WhatsApp answers a contact with no picture, or
+      // one hidden by privacy, with an error node (404 / 401), which Baileys throws with
+      // the code in `data`; a timeout or a closed socket carries no such code. Only the
+      // first is an answer about the picture.
+      const answered = typeof (error as any)?.data === 'number';
+      return { wuid: jid, profilePictureUrl: null, lookupFailed: !answered };
     }
   }
 

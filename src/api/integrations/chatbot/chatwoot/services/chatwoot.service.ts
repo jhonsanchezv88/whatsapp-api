@@ -37,6 +37,10 @@ import mimeTypes from 'mime-types';
 import path from 'path';
 import { Readable } from 'stream';
 
+// LOGICFY (2026-12-08): how often an existing contact's WhatsApp picture is asked for
+// again when they write (see createConversation).
+const PROFILE_PICTURE_RECHECK_SECONDS = 24 * 60 * 60;
+
 interface ChatwootMessage {
   messageId?: number;
   inboxId?: number;
@@ -904,15 +908,26 @@ export class ChatwootService {
           }
         }
 
-        // LOGICFY: for a LID-only chat `chatId` is the LID's digits, and the phone JID
-        // built from them does not exist — the lookup can only time out (60s by
-        // default in Baileys; now capped in profilePicture()). Skip it: there is no
-        // avatar to find, and the customer's first message is waiting on this line.
+        // LOGICFY (2026-12-08): the contact's WhatsApp picture.
+        // A LID-only customer (a WhatsApp username, the phone number hidden) is asked for
+        // by the LID itself. `chatId` is only the LID's digits, and the phone JID built
+        // from them does not exist: WhatsApp answers it with "no picture", so these
+        // contacts never got one (staging account 12, "🧚‍♀️" 159356255514747@lid: the
+        // LID JID returns her picture, the digits return null). The 2026-09-04 version
+        // skipped the lookup altogether, because the fabricated JID also used to hang.
+        // An existing contact is asked again at most once a day (a cache miss here is
+        // every 30 minutes of activity); a new contact is always asked.
         const isLidOnly = isLid && !isGroup && !body.key.remoteJidAlt;
-        const picture_url = isLidOnly
-          ? { wuid: remoteJid, profilePictureUrl: null }
-          : await this.waMonitor.waInstances[instance.instanceName].profilePicture(chatId);
-        this.logger.verbose(`Contact profile picture URL: ${JSON.stringify(picture_url)}`);
+        const pictureTarget = isLidOnly ? remoteJid : chatId;
+        const pictureCheckedKey = `${instance.instanceName}:profilePictureChecked-${remoteJid}`;
+        const lookUpPicture = async (): Promise<{ profilePictureUrl?: string | null; lookupFailed?: boolean }> => {
+          const result = await this.waMonitor.waInstances[instance.instanceName].profilePicture(pictureTarget);
+          this.logger.verbose(`Contact profile picture URL: ${JSON.stringify(result)}`);
+          if (result && !result.lookupFailed) {
+            await this.cache.set(pictureCheckedKey, true, PROFILE_PICTURE_RECHECK_SECONDS);
+          }
+          return result || { profilePictureUrl: null, lookupFailed: true };
+        };
 
         this.logger.verbose(`Searching contact for: ${chatId}`);
         let contact = await this.findContact(instance, chatId);
@@ -947,29 +962,41 @@ export class ChatwootService {
         if (contact) {
           this.logger.verbose(`Found contact: ID:${contact.id} - Name:${contact.name}`);
           if (!body.key.fromMe) {
-            const waProfilePictureFile =
-              picture_url?.profilePictureUrl?.split('#')[0].split('?')[0].split('/').pop() || '';
+            // Skipped (null) when checked in the last day; a failed lookup is not an
+            // answer, so it neither sets nor clears the avatar.
+            const picture = (await this.cache.has(pictureCheckedKey)) ? null : await lookUpPicture();
+            const pictureKnown = !!picture && !picture.lookupFailed;
+            const waProfilePictureFile = picture?.profilePictureUrl?.split('#')[0].split('?')[0].split('/').pop() || '';
             const chatwootProfilePictureFile = contact?.thumbnail?.split('#')[0].split('?')[0].split('/').pop() || '';
-            const pictureNeedsUpdate = waProfilePictureFile !== chatwootProfilePictureFile;
+            const pictureNeedsUpdate = pictureKnown && waProfilePictureFile !== chatwootProfilePictureFile;
             const nameNeedsUpdate = !contact.name || contact.name === chatId;
             this.logger.verbose(`Picture needs update: ${pictureNeedsUpdate}`);
             this.logger.verbose(`Name needs update: ${nameNeedsUpdate}`);
             if (pictureNeedsUpdate || nameNeedsUpdate) {
-              contact = await this.updateContact(instance, contact.id, {
+              // Cast: the SDK types contacts.update() as void (see the LID reuse above).
+              const updatedContact = (await this.updateContact(instance, contact.id, {
                 ...(nameNeedsUpdate && { name: nameContact }),
-                ...(waProfilePictureFile === '' && { avatar: null }),
-                ...(pictureNeedsUpdate && { avatar_url: picture_url?.profilePictureUrl }),
-              });
+                ...(pictureNeedsUpdate && waProfilePictureFile === '' && { avatar: null }),
+                ...(pictureNeedsUpdate && waProfilePictureFile !== '' && { avatar_url: picture?.profilePictureUrl }),
+              })) as any;
+              if (pictureNeedsUpdate) {
+                this.logger.info(
+                  `LOGICFY: contact ${contact.id} (${remoteJid}) picture ${waProfilePictureFile ? 'updated' : 'removed'}`,
+                );
+              }
+              // updateContact answers null on failure; keep the contact we found.
+              contact = updatedContact || contact;
             }
           }
         } else {
+          const picture = await lookUpPicture();
           contact = await this.createContact(
             instance,
             chatId,
             filterInbox.id,
             isGroup,
             nameContact,
-            picture_url.profilePictureUrl || null,
+            picture.profilePictureUrl || null,
             phoneNumber,
           );
         }
