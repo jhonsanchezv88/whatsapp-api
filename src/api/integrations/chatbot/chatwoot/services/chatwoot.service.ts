@@ -53,6 +53,42 @@ export class ChatwootService {
 
   private provider: any;
 
+  // LOGICFY (2026-12-07): the send still running for each chat (instance:chat), so the next
+  // message to the same chat waits for it. Shared by every ChatwootService instance.
+  private static readonly chatSendChains = new Map<string, Promise<void>>();
+  // A send that hangs must not hold the chat forever.
+  private static readonly CHAT_SEND_WAIT_MS = 120_000;
+
+  /**
+   * Runs `send` after the previous send to the same chat has finished (or failed, or waited
+   * CHAT_SEND_WAIT_MS), so messages reach WhatsApp in the order Chatwoot's webhooks arrive.
+   * Different chats still send side by side.
+   */
+  private async inChatSendOrder<T>(key: string, send: () => Promise<T>): Promise<T> {
+    const chains = ChatwootService.chatSendChains;
+    const previous = chains.get(key) ?? Promise.resolve();
+    let release: () => void = () => undefined;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chain = previous.then(() => current);
+    chains.set(key, chain);
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      previous,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ChatwootService.CHAT_SEND_WAIT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+    try {
+      return await send();
+    } finally {
+      release();
+      if (chains.get(key) === chain) chains.delete(key);
+    }
+  }
+
   constructor(
     private readonly waMonitor: WAMonitoringService,
     private readonly configService: ConfigService,
@@ -1816,104 +1852,109 @@ export class ChatwootService {
         };
 
         // A webhook is one message; the loop is kept only so the body below is untouched.
-        for (const message of [triggeringMessage]) {
-          if (message.attachments && message.attachments.length > 0) {
-            for (const attachment of message.attachments) {
-              if (!messageReceived) {
-                formatText = null;
+        // LOGICFY (2026-12-07): one chat's messages leave in the order they were written.
+        // logicfy sends several files as one message each; sent side by side, a big video
+        // reached WhatsApp after the photos written after it. See inChatSendOrder.
+        await this.inChatSendOrder(`${instance.instanceName}:${chatId}`, async () => {
+          for (const message of [triggeringMessage]) {
+            if (message.attachments && message.attachments.length > 0) {
+              for (const attachment of message.attachments) {
+                if (!messageReceived) {
+                  formatText = null;
+                }
+
+                const options: Options = {
+                  quoted: await this.getQuotedMessage(body, instance),
+                };
+
+                const attachmentSendStart = Date.now();
+                await this.waitForAttachment(attachment.data_url);
+                const messageSent = await this.sendAttachment(
+                  waInstance,
+                  chatId,
+                  attachment.data_url,
+                  formatText,
+                  options,
+                  // LOGICFY: a sticker is one attachment with no text (see sendAttachment)
+                  body?.content_attributes?.is_sticker === true && message.attachments.length === 1,
+                );
+                this.logger.info(
+                  `CHATWOOT SEND: attachment sent to ${chatId} in ${Date.now() - attachmentSendStart}ms (msg=${body.id})`,
+                );
+                if (!messageSent && body.conversation?.id) {
+                  this.onSendMessageError(instance, body.conversation?.id);
+                }
+
+                await this.updateChatwootMessageId(
+                  {
+                    ...messageSent,
+                  },
+                  {
+                    messageId: body.id,
+                    inboxId: body.inbox?.id,
+                    conversationId: body.conversation?.id,
+                    contactInboxSourceId: body.conversation?.contact_inbox?.source_id,
+                  },
+                  instance,
+                );
+              }
+            } else {
+              if (!formatText || formatText.trim().length === 0) {
+                // Nothing to send and nothing to attach. Sending anyway makes
+                // textMessage() throw "Text is required", which surfaces to the human as
+                // "🚨 The message could not be sent" — an alarming note about a message
+                // that never had any content. Log it and move on instead.
+                this.logger.warn(
+                  `CHATWOOT WEBHOOK: outgoing message ${body.id} has neither text nor attachments — nothing to send`,
+                );
+                continue;
               }
 
-              const options: Options = {
+              const data: SendTextDto = {
+                number: chatId,
+                text: formatText,
+                delay: Math.floor(Math.random() * (2000 - 500 + 1)) + 500,
                 quoted: await this.getQuotedMessage(body, instance),
               };
 
-              const attachmentSendStart = Date.now();
-              await this.waitForAttachment(attachment.data_url);
-              const messageSent = await this.sendAttachment(
-                waInstance,
-                chatId,
-                attachment.data_url,
-                formatText,
-                options,
-                // LOGICFY: a sticker is one attachment with no text (see sendAttachment)
-                body?.content_attributes?.is_sticker === true && message.attachments.length === 1,
-              );
-              this.logger.info(
-                `CHATWOOT SEND: attachment sent to ${chatId} in ${Date.now() - attachmentSendStart}ms (msg=${body.id})`,
-              );
-              if (!messageSent && body.conversation?.id) {
-                this.onSendMessageError(instance, body.conversation?.id);
+              sendTelemetry('/message/sendText');
+
+              let messageSent: any;
+              try {
+                const textSendStart = Date.now();
+                messageSent = await waInstance?.textMessage(data, true);
+                this.logger.info(
+                  `CHATWOOT SEND: text sent to ${chatId} in ${Date.now() - textSendStart}ms (msg=${body.id}, delay=${data.delay ?? 0}, typing_disabled=${this.configService.get<Chatwoot>('CHATWOOT').DISABLE_TYPING})`,
+                );
+                if (!messageSent) {
+                  throw new Error('Message not sent');
+                }
+
+                if (Long.isLong(messageSent?.messageTimestamp)) {
+                  messageSent.messageTimestamp = messageSent.messageTimestamp?.toNumber();
+                }
+
+                await this.updateChatwootMessageId(
+                  {
+                    ...messageSent,
+                  },
+                  {
+                    messageId: body.id,
+                    inboxId: body.inbox?.id,
+                    conversationId: body.conversation?.id,
+                    contactInboxSourceId: body.conversation?.contact_inbox?.source_id,
+                  },
+                  instance,
+                );
+              } catch (error) {
+                if (!messageSent && body.conversation?.id) {
+                  this.onSendMessageError(instance, body.conversation?.id, error);
+                }
+                throw error;
               }
-
-              await this.updateChatwootMessageId(
-                {
-                  ...messageSent,
-                },
-                {
-                  messageId: body.id,
-                  inboxId: body.inbox?.id,
-                  conversationId: body.conversation?.id,
-                  contactInboxSourceId: body.conversation?.contact_inbox?.source_id,
-                },
-                instance,
-              );
-            }
-          } else {
-            if (!formatText || formatText.trim().length === 0) {
-              // Nothing to send and nothing to attach. Sending anyway makes
-              // textMessage() throw "Text is required", which surfaces to the human as
-              // "🚨 The message could not be sent" — an alarming note about a message
-              // that never had any content. Log it and move on instead.
-              this.logger.warn(
-                `CHATWOOT WEBHOOK: outgoing message ${body.id} has neither text nor attachments — nothing to send`,
-              );
-              continue;
-            }
-
-            const data: SendTextDto = {
-              number: chatId,
-              text: formatText,
-              delay: Math.floor(Math.random() * (2000 - 500 + 1)) + 500,
-              quoted: await this.getQuotedMessage(body, instance),
-            };
-
-            sendTelemetry('/message/sendText');
-
-            let messageSent: any;
-            try {
-              const textSendStart = Date.now();
-              messageSent = await waInstance?.textMessage(data, true);
-              this.logger.info(
-                `CHATWOOT SEND: text sent to ${chatId} in ${Date.now() - textSendStart}ms (msg=${body.id}, delay=${data.delay ?? 0}, typing_disabled=${this.configService.get<Chatwoot>('CHATWOOT').DISABLE_TYPING})`,
-              );
-              if (!messageSent) {
-                throw new Error('Message not sent');
-              }
-
-              if (Long.isLong(messageSent?.messageTimestamp)) {
-                messageSent.messageTimestamp = messageSent.messageTimestamp?.toNumber();
-              }
-
-              await this.updateChatwootMessageId(
-                {
-                  ...messageSent,
-                },
-                {
-                  messageId: body.id,
-                  inboxId: body.inbox?.id,
-                  conversationId: body.conversation?.id,
-                  contactInboxSourceId: body.conversation?.contact_inbox?.source_id,
-                },
-                instance,
-              );
-            } catch (error) {
-              if (!messageSent && body.conversation?.id) {
-                this.onSendMessageError(instance, body.conversation?.id, error);
-              }
-              throw error;
             }
           }
-        }
+        });
 
         const chatwootRead = this.configService.get<Chatwoot>('CHATWOOT').MESSAGE_READ;
         if (chatwootRead) {
