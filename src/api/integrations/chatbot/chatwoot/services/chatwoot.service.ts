@@ -3024,6 +3024,13 @@ export class ChatwootService {
 
         const messageType = key?.fromMe ? 'outgoing' : 'incoming';
 
+        // LOGICFY: 'messages.edit' comes from a messages.upsert protocol message, and Baileys runs with
+        // emitOwnEvents: false, so an edit of one of our own messages that arrives here was made in WhatsApp
+        // itself (phone app, WhatsApp Web, desktop); edits made from Chatwoot arrive as 'send.message.update'.
+        // Mark it like the messages typed there, or its "Edited" copy looks like the AI's. See
+        // whatsappAppAttributes().
+        const editedInWhatsappApp = event === 'messages.edit' && key?.fromMe === true;
+
         if (message && message.chatwootConversationId && message.chatwootMessageId) {
           // Criar nova mensagem com formato: "Mensagem editada:\n\nteste1"
           const editedText = `\n\n\`${i18next.t('cw.message.edited')}:\`\n\n${editedMessageContent}`;
@@ -3040,6 +3047,7 @@ export class ChatwootService {
             },
             'WAID:' + body.key.id,
             null,
+            editedInWhatsappApp,
           );
           if (!send) {
             this.logger.warn('edited message not sent');

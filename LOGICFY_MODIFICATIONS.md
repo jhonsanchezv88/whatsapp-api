@@ -1,6 +1,6 @@
 # Logicfy modifications to Evolution API
 
-_Last updated: 2026-11-29 (the "not sent" private note is calm and says when a disconnected line was the cause). Previously 2026-11-28 (messages typed in the WhatsApp app are marked `logicfy_whatsapp_app` for the Chatwoot UI). Previously 2026-11-07 (re-pairing no longer floods Chatwoot with contact lookups). Previously 2026-11-06 (ack `<status>` stanzas and ignore `@bot` senders to end the 50-minute disconnect loop; libsignal key dumps and decrypt stack traces filtered out of the logs; whole-message logs reduced to a summary). Previously 2026-10-22 (inbox resolved by its webhook URL first, stale `nameInbox` corrected in place; 2026-10-19: name AND `Channel::Api`, wrong-inbox cache entries self-heal). Previously 2026-10-13 (typing presence relayed from Chatwoot typing events), 2026-09-04 (evening). Fork of Evolution API v2.3.7 (`jhonsanchezv88/whatsapp-api`)._
+_Last updated: 2026-12-09 (an edit made in the WhatsApp app of one of our messages is marked `logicfy_whatsapp_app` too). Previously 2026-11-29 (the "not sent" private note is calm and says when a disconnected line was the cause). Previously 2026-11-28 (messages typed in the WhatsApp app are marked `logicfy_whatsapp_app` for the Chatwoot UI). Previously 2026-11-07 (re-pairing no longer floods Chatwoot with contact lookups). Previously 2026-11-06 (ack `<status>` stanzas and ignore `@bot` senders to end the 50-minute disconnect loop; libsignal key dumps and decrypt stack traces filtered out of the logs; whole-message logs reduced to a summary). Previously 2026-10-22 (inbox resolved by its webhook URL first, stale `nameInbox` corrected in place; 2026-10-19: name AND `Channel::Api`, wrong-inbox cache entries self-heal). Previously 2026-10-13 (typing presence relayed from Chatwoot typing events), 2026-09-04 (evening). Fork of Evolution API v2.3.7 (`jhonsanchezv88/whatsapp-api`)._
 
 This is the authoritative list of every change this fork carries on top of upstream
 Evolution API. **Read it before merging upstream** — these are the sites that will
@@ -162,6 +162,16 @@ replies typed in Chatwoot) never come back as an upsert: they arrive as `send.me
 not at all. Display only — logicfy's backend still tells a person from an AI echo by the
 `WAID:` source_id. If `emitOwnEvents` is ever turned on, this flag would mark the AI's
 messages too: revisit it then.
+
+2026-12-09: edits too. `messages.edit` (an edit WhatsApp sent us, from the same upsert
+stream) of a `fromMe` message posts its "Edited" copy with the flag; edits made from
+Chatwoot arrive as `send.message.update` and stay unmarked. Test:
+`test/whatsappAppMessage.test.ts` (`npx tsx test/whatsappAppMessage.test.ts`).
+
+Deploy gotcha: the flag reaches production only when the fork's `main` deploys. It was
+built on 2026-11-28 but reached the production gateways only on 2026-12-09 15:43 UTC, so
+phone-typed messages between those dates were posted without it and still look like the
+AI's (production conversation 118 of account 396, message 1208067, 14:56 UTC).
 
 ## 3. Latency & logging
 
