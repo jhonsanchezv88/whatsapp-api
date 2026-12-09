@@ -272,6 +272,8 @@ export class BaileysStartupService extends ChannelStartupService {
 
   // Cache TTL constants (in seconds)
   private readonly MESSAGE_CACHE_TTL_SECONDS = 5 * 60; // 5 minutes - avoid duplicate message processing
+  // LOGICFY: how long a handled message id is remembered (see messages.upsert).
+  private readonly HANDLED_MESSAGE_TTL_SECONDS = 24 * 60 * 60;
   private readonly UPDATE_CACHE_TTL_SECONDS = 30 * 60; // 30 minutes - avoid duplicate status updates
 
   public stateConnection: wa.StateConnection = { state: 'close' };
@@ -1220,6 +1222,25 @@ export class BaileysStartupService extends ChannelStartupService {
             continue;
           }
 
+          // LOGICFY (2026-12-09): one WhatsApp message is handled once. When this
+          // connection cannot decrypt a message, WhatsApp retries it and Baileys also asks
+          // the phone to resend it ("Message received from phone" above); both copies can
+          // get here with the same key id. Staging, 2026-12-09: a group message from a
+          // member who hides their number (A5E1FAD5…) reached the inbox at 16:15:01 and
+          // again at 16:15:22, the second copy without the sender's name. Nothing further
+          // down checks the id (Chatwoot accepts a repeated source_id, the message table
+          // has no unique key on it), so the first copy wins and later copies stop here.
+          // The key ignores remoteJid on purpose: one copy can be LID-addressed and the
+          // other phone-addressed.
+          if (received.key?.id) {
+            const handledKey = `upsert_handled_${this.instanceId}_${received.key.fromMe ? 'me' : 'them'}_${received.key.id}`;
+            if (await this.baileysCache.get(handledKey)) {
+              this.logger.info(`LOGICFY: message ${received.key.id} was already handled; dropping the repeated copy`);
+              continue;
+            }
+            await this.baileysCache.set(handledKey, true, this.HANDLED_MESSAGE_TTL_SECONDS);
+          }
+
           const existingChat = await this.prismaRepository.chat.findFirst({
             where: { instanceId: this.instanceId, remoteJid: received.key.remoteJid },
             select: { id: true, name: true },
@@ -1285,6 +1306,25 @@ export class BaileysStartupService extends ChannelStartupService {
           }
           if (messageRaw.key.remoteJid?.includes('@lid') && messageRaw.key.remoteJidAlt) {
             messageRaw.key.remoteJidLid = messageRaw.key.remoteJid;
+          }
+
+          // LOGICFY (2026-12-09): the same for the sender of a group message. A member
+          // who hides their number writes as "<lid>@lid" with no participantAlt, and the
+          // inbox showed that LID formatted as a phone ("+1 21947006443589"). The
+          // mapping store often knows the real number (the owner's WhatsApp showed it).
+          if (
+            messageRaw.key.remoteJid?.endsWith('@g.us') &&
+            messageRaw.key.participant?.includes('@lid') &&
+            !messageRaw.key.participantAlt
+          ) {
+            try {
+              const pnJid = await this.client.signalRepository.lidMapping.getPNForLID(messageRaw.key.participant);
+              if (pnJid) {
+                messageRaw.key.participantAlt = jidNormalizedUser(pnJid);
+              }
+            } catch (error) {
+              this.logger.verbose(`LOGICFY: LID→PN lookup failed for ${messageRaw.key.participant}: ${error?.message}`);
+            }
           }
 
           if (messageRaw.messageType === 'pollUpdateMessage') {

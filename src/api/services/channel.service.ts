@@ -154,6 +154,7 @@ export class ChannelStartupService {
     this.localSettings.readStatus = data?.readStatus;
     this.localSettings.syncFullHistory = data?.syncFullHistory;
     this.localSettings.wavoipToken = data?.wavoipToken;
+    this.localSettings.groupMembersAsContacts = data?.groupMembersAsContacts;
   }
 
   public async setSettings(data: SettingsDto) {
@@ -170,6 +171,8 @@ export class ChannelStartupService {
         readStatus: data.readStatus,
         syncFullHistory: data.syncFullHistory,
         wavoipToken: data.wavoipToken,
+        // LOGICFY: left out of a request = unchanged (Prisma skips undefined).
+        groupMembersAsContacts: data.groupMembersAsContacts,
       },
       create: {
         rejectCall: data.rejectCall,
@@ -180,6 +183,7 @@ export class ChannelStartupService {
         readStatus: data.readStatus,
         syncFullHistory: data.syncFullHistory,
         wavoipToken: data.wavoipToken,
+        groupMembersAsContacts: data.groupMembersAsContacts === true,
         instanceId: this.instanceId,
       },
     });
@@ -192,6 +196,8 @@ export class ChannelStartupService {
     this.localSettings.readStatus = data?.readStatus;
     this.localSettings.syncFullHistory = data?.syncFullHistory;
     this.localSettings.wavoipToken = data?.wavoipToken;
+    this.localSettings.groupMembersAsContacts =
+      data?.groupMembersAsContacts ?? this.localSettings.groupMembersAsContacts ?? false;
 
     if (this.localSettings.wavoipToken && this.localSettings.wavoipToken.length > 0) {
       this.client.ws.close();
@@ -219,6 +225,7 @@ export class ChannelStartupService {
       readStatus: data.readStatus,
       syncFullHistory: data.syncFullHistory,
       wavoipToken: data.wavoipToken,
+      groupMembersAsContacts: data.groupMembersAsContacts,
     };
   }
 

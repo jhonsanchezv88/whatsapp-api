@@ -345,6 +345,8 @@ export class ChatwootService {
     name?: string,
     avatar_url?: string,
     jid?: string,
+    // LOGICFY: false for a group member known only by LID, whose digits are no phone.
+    withPhone = true,
   ) {
     try {
       const client = await this.clientCw(instance);
@@ -363,7 +365,7 @@ export class ChatwootService {
           avatar_url: avatar_url,
         };
 
-        if ((jid && jid.includes('@')) || !jid) {
+        if (withPhone && ((jid && jid.includes('@')) || !jid)) {
           data['phone_number'] = `+${phoneNumber}`;
         }
       } else {
@@ -875,36 +877,52 @@ export class ChatwootService {
           const group = await this.waMonitor.waInstances[instance.instanceName].client.groupMetadata(chatId);
           this.logger.verbose(`Group metadata: JID:${group.JID} - Subject:${group?.subject || group?.Name}`);
 
-          const participantJid = isLid && !body.key.fromMe ? body.key.participantAlt : body.key.participant;
           nameContact = `${group.subject} (GROUP)`;
 
-          const picture_url = await this.waMonitor.waInstances[instance.instanceName].profilePicture(
-            participantJid.split('@')[0],
-          );
-          this.logger.verbose(`Participant profile picture URL: ${JSON.stringify(picture_url)}`);
+          // LOGICFY (2026-12-09): group members become contacts only when the inbox asks
+          // for it ("Also add group members to Contacts", off by default), so people
+          // who only write in groups do not fill the Contacts list.
+          //
+          // The sender used to be `isLid ? participantAlt : participant`. A member who
+          // hides their number has no participantAlt, the undefined `.split` threw, and
+          // after five retries the message was DROPPED (staging 2026-12-09, group
+          // 120363412731683816@g.us, a video at 16:15). Fall back to the participant.
+          const participantJid: string | undefined =
+            (isLid && !body.key.fromMe && body.key.participantAlt) || body.key.participant;
+          const addMembers = !!this.waMonitor.waInstances[instance.instanceName]?.localSettings?.groupMembersAsContacts;
 
-          const findParticipant = await this.findContact(instance, participantJid.split('@')[0]);
-
-          if (findParticipant) {
-            this.logger.verbose(
-              `Found participant: ID:${findParticipant.id} - Name: ${findParticipant.name} - identifier: ${findParticipant.identifier}`,
+          if (addMembers && participantJid && !body.key.fromMe) {
+            const memberId = participantJid.split('@')[0].split(':')[0];
+            const picture_url = await this.waMonitor.waInstances[instance.instanceName].profilePicture(
+              participantJid.includes('@lid') ? participantJid : memberId,
             );
-            if (!findParticipant.name || findParticipant.name === chatId) {
-              await this.updateContact(instance, findParticipant.id, {
-                name: body.pushName,
-                avatar_url: picture_url.profilePictureUrl || null,
-              });
+            this.logger.verbose(`Participant profile picture URL: ${JSON.stringify(picture_url)}`);
+            const memberName = this.groupMemberName(body.pushName, participantJid);
+
+            const findParticipant = await this.findContact(instance, memberId);
+
+            if (findParticipant) {
+              this.logger.verbose(
+                `Found participant: ID:${findParticipant.id} - Name: ${findParticipant.name} - identifier: ${findParticipant.identifier}`,
+              );
+              if (memberName && (!findParticipant.name || findParticipant.name === chatId)) {
+                await this.updateContact(instance, findParticipant.id, {
+                  name: memberName,
+                  avatar_url: picture_url?.profilePictureUrl || null,
+                });
+              }
+            } else {
+              await this.createContact(
+                instance,
+                memberId,
+                filterInbox.id,
+                false,
+                memberName || memberId,
+                picture_url?.profilePictureUrl || null,
+                participantJid,
+                !participantJid.includes('@lid'),
+              );
             }
-          } else {
-            await this.createContact(
-              instance,
-              participantJid.split('@')[0].split(':')[0],
-              filterInbox.id,
-              false,
-              body.pushName,
-              picture_url.profilePictureUrl || null,
-              participantJid,
-            );
           }
         }
 
@@ -2541,6 +2559,69 @@ export class ChatwootService {
     return messageContent;
   }
 
+  // LOGICFY (2026-12-09): who wrote a group message, as the inbox shows it above the
+  // text ("+57 315 3286425 - Angélica"). Upstream always built "<phone> - <pushName>"
+  // from participantAlt or the participant, so a member who hides their number showed
+  // their LID formatted as a phone ("+1 21947006443589"), and a copy resent by the
+  // phone, which carries no pushName, showed the raw "121947006443589@lid" as the name.
+  // Now: the number only when it is a real one (participantAlt, which the WhatsApp
+  // service also fills from the LID mapping store, or a phone-addressed participant);
+  // the name from pushName, else the name this gateway last saw for that member; the
+  // username when WhatsApp sends one (newer Baileys); never a LID.
+  private async groupSenderLabel(instance: InstanceDto, body: any): Promise<string> {
+    const key = body?.key || {};
+    const participant: string = key.participant || '';
+    const phoneJid: string =
+      key.participantAlt && !String(key.participantAlt).includes('@lid')
+        ? key.participantAlt
+        : participant.endsWith('@s.whatsapp.net')
+          ? participant
+          : '';
+
+    let phone = '';
+    if (phoneJid) {
+      const digits = phoneJid.split('@')[0].split(':')[0];
+      phone = parsePhoneNumberFromString(`+${digits}`)?.formatInternational() || `+${digits}`;
+    }
+
+    // Remember each member's name: a copy without pushName then still shows it.
+    const nameKey = `${instance.instanceName}:groupMemberName-${participant}`;
+    let name = this.groupMemberName(body?.pushName, participant);
+    if (name && participant) {
+      await this.cache.set(nameKey, name, 30 * 24 * 60 * 60);
+    } else if (participant) {
+      name = this.groupMemberName(await this.cache.get(nameKey), participant);
+    }
+    if (!name) {
+      try {
+        const jids = [participant, phoneJid].filter(Boolean);
+        const known = jids.length
+          ? await this.prismaRepository.contact.findFirst({
+              where: { instanceId: instance.instanceId, remoteJid: { in: jids } },
+              select: { pushName: true },
+            })
+          : null;
+        name = this.groupMemberName(known?.pushName, participant);
+      } catch (error) {
+        this.logger.verbose(`LOGICFY: group member name lookup failed: ${error?.message}`);
+      }
+    }
+
+    const username = typeof key.participantUsername === 'string' ? key.participantUsername.replace(/^@/, '') : '';
+    const who = [phone || (username ? `@${username}` : ''), name].filter(Boolean);
+    return who.length ? who.join(' - ') : '~';
+  }
+
+  // A usable display name for a group member, or '' when WhatsApp gave none: Evolution
+  // falls back to the participant JID (or its digits) when pushName is missing.
+  private groupMemberName(pushName: unknown, participantJid: string): string {
+    const name = typeof pushName === 'string' ? pushName.trim() : '';
+    if (!name || name.includes('@')) return '';
+    const digits = (participantJid || '').split('@')[0].split(':')[0];
+    if (digits && name === digits) return '';
+    return name;
+  }
+
   public async eventWhatsapp(event: string, instance: InstanceDto, body: any) {
     try {
       const waInstance = this.waMonitor.waInstances[instance.instanceName];
@@ -2721,19 +2802,12 @@ export class ChatwootService {
           fileStream.push(null);
 
           if (body.key.remoteJid.includes('@g.us')) {
-            const participantName = body.pushName;
-            const rawPhoneNumber =
-              body.key.addressingMode === 'lid' && !body.key.fromMe && body.key.participantAlt
-                ? body.key.participantAlt.split('@')[0].split(':')[0]
-                : body.key.participant.split('@')[0].split(':')[0];
-            const formattedPhoneNumber = parsePhoneNumberFromString(`+${rawPhoneNumber}`).formatInternational();
+            const sender = await this.groupSenderLabel(instance, body);
 
             let content: string;
 
             if (!body.key.fromMe) {
-              content = bodyMessage
-                ? `**${formattedPhoneNumber} - ${participantName}:**\n\n${bodyMessage}`
-                : `**${formattedPhoneNumber} - ${participantName}:**`;
+              content = bodyMessage ? `**${sender}:**\n\n${bodyMessage}` : `**${sender}:**`;
             } else {
               content = bodyMessage || '';
             }
@@ -2909,17 +2983,12 @@ export class ChatwootService {
         }
 
         if (body.key.remoteJid.includes('@g.us')) {
-          const participantName = body.pushName;
-          const rawPhoneNumber =
-            body.key.addressingMode === 'lid' && !body.key.fromMe && body.key.participantAlt
-              ? body.key.participantAlt.split('@')[0].split(':')[0]
-              : body.key.participant.split('@')[0].split(':')[0];
-          const formattedPhoneNumber = parsePhoneNumberFromString(`+${rawPhoneNumber}`).formatInternational();
+          const sender = await this.groupSenderLabel(instance, body);
 
           let content: string;
 
           if (!body.key.fromMe) {
-            content = `**${formattedPhoneNumber} - ${participantName}:**\n\n${bodyMessage}`;
+            content = `**${sender}:**\n\n${bodyMessage}`;
           } else {
             content = `${bodyMessage}`;
           }

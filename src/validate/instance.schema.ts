@@ -44,6 +44,7 @@ export const instanceSchema: JSONSchema7 = {
     readStatus: { type: 'boolean' },
     syncFullHistory: { type: 'boolean' },
     wavoipToken: { type: 'string' },
+    groupMembersAsContacts: { type: 'boolean' },
     // Proxy
     proxyHost: { type: 'string' },
     proxyPort: { type: 'string' },
