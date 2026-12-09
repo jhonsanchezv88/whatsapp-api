@@ -88,6 +88,7 @@ export declare namespace wa {
     readStatus?: boolean;
     syncFullHistory?: boolean;
     wavoipToken?: string;
+    groupMembersAsContacts?: boolean;
   };
 
   export type LocalEvent = {

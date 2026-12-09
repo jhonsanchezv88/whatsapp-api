@@ -23,6 +23,7 @@ export class InstanceDto extends IntegrationDto {
   readMessages?: boolean;
   readStatus?: boolean;
   syncFullHistory?: boolean;
+  groupMembersAsContacts?: boolean;
   wavoipToken?: string;
   // proxy
   proxyHost?: string;

@@ -7,4 +7,6 @@ export class SettingsDto {
   readStatus?: boolean;
   syncFullHistory?: boolean;
   wavoipToken?: string;
+  // LOGICFY: group members become Chatwoot contacts (off by default).
+  groupMembersAsContacts?: boolean;
 }

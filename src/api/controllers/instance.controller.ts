@@ -131,6 +131,7 @@ export class InstanceController {
         readStatus: instanceData.readStatus === true,
         syncFullHistory: instanceData.syncFullHistory === true,
         wavoipToken: instanceData.wavoipToken || '',
+        groupMembersAsContacts: instanceData.groupMembersAsContacts === true,
       };
 
       await this.settingsService.create(instanceDto, settings);
