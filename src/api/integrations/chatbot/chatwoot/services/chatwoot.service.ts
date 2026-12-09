@@ -2321,8 +2321,16 @@ export class ChatwootService {
       return;
     }
 
+    // LOGICFY (owner, 2026-12-09): react with the bare key (chat, fromMe, id, and the
+    // participant only in a group). The stored key also carries remoteJidAlt, remoteJidLid,
+    // addressingMode and an empty participant; with them the reaction reached the customer, but
+    // the business's own phone / WhatsApp Web did not show it on the customer's message.
+    // Tested on staging: the bare key (with the LID or the phone JID) shows on both phones.
+    const reactKey: WAMessageKey = { remoteJid: key.remoteJid, fromMe: !!key.fromMe, id: key.id };
+    if (key.participant) reactKey.participant = key.participant;
+
     try {
-      await waInstance.client.sendMessage(key.remoteJid, { react: { text: body?.emoji || '', key } });
+      await waInstance.client.sendMessage(key.remoteJid, { react: { text: body?.emoji || '', key: reactKey } });
     } catch (error) {
       this.logger.error(`[reaction] could not send it: ${error?.message || error}`);
     }
