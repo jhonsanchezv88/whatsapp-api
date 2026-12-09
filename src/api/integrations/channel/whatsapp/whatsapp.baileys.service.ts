@@ -129,6 +129,8 @@ import makeWASocket, {
   Product,
   proto,
   UserFacingSocketConfig,
+  USyncQuery,
+  USyncUser,
   WABrowserDescription,
   WAMediaUpload,
   WAMessage,
@@ -180,6 +182,8 @@ const chatwootContactSyncQueue = new PacedTaskQueue({
 });
 
 const PROFILE_PICTURE_TIMEOUT_MS = 8_000;
+// LOGICFY: see whatsappUsername(). Same reasoning as the picture lookup.
+const USERNAME_LOOKUP_TIMEOUT_MS = 8_000;
 
 const groupMetadataCache = new CacheService(new CacheEngine(configService, 'groups').getEngine());
 
@@ -847,6 +851,10 @@ export class BaileysStartupService extends ChannelStartupService {
   private readonly contactHandle = {
     'contacts.upsert': async (contacts: Contact[]) => {
       try {
+        // LOGICFY (2026-12-09): WhatsApp's contact sync carries usernames (Baileys 7.0.2).
+        this.queueWhatsAppUsernames(
+          contacts.filter((c: any) => c?.username).map((c: any) => [[c.id, c.lid], c.username]),
+        );
         const contactsRaw: any = contacts.map((contact) => ({
           remoteJid: contact.id,
           pushName: contact?.name || contact?.verifiedName || contact.id.split('@')[0],
@@ -882,6 +890,9 @@ export class BaileysStartupService extends ChannelStartupService {
           );
         }
 
+        const usernamesById = new Map(
+          contacts.filter((c: any) => c?.username).map((c: any) => [c.id, c.username as string]),
+        );
         const updatedContacts = await Promise.all(
           contacts.map(async (contact) => ({
             remoteJid: contact.id,
@@ -927,8 +938,12 @@ export class BaileysStartupService extends ChannelStartupService {
                   return;
                 }
 
+                // LOGICFY (2026-12-09): when WhatsApp's only "name" for a contact is its bare
+                // username, the username rule names it (@username); writing it here would
+                // undo that on every sync.
+                const nameIsUsername = usernamesById.get(contact.remoteJid) === contact.pushName;
                 await this.chatwootService.updateContact(instance, findParticipant.id, {
-                  name: contact.pushName,
+                  ...(nameIsUsername ? {} : { name: contact.pushName }),
                   avatar_url: contact.profilePicUrl,
                 });
               });
@@ -945,6 +960,10 @@ export class BaileysStartupService extends ChannelStartupService {
     },
 
     'contacts.update': async (contacts: Partial<Contact>[]) => {
+      // LOGICFY (2026-12-09): see contacts.upsert.
+      this.queueWhatsAppUsernames(
+        contacts.filter((c: any) => c?.username).map((c: any) => [[c.id, c.lid], c.username]),
+      );
       const contactsRaw: { remoteJid: string; pushName?: string; profilePicUrl?: string; instanceId: string }[] = [];
       // LOGICFY (2026-12-09): WhatsApp tells us when a picture changes (`imgUrl: 'changed'`
       // or 'removed', for a person or a GROUP). The new picture was only saved here; the
@@ -1176,6 +1195,7 @@ export class BaileysStartupService extends ChannelStartupService {
             this.logger.warn(`Message ignored with messageStubParameters: ${messageLogSummary(received)}`);
             continue;
           }
+          this.noteWhatsAppUsernames(received.key);
           if (received.message?.conversation || received.message?.extendedTextMessage?.text) {
             const text = received.message?.conversation || received.message?.extendedTextMessage?.text;
 
@@ -2230,6 +2250,61 @@ export class BaileysStartupService extends ChannelStartupService {
       // first is an answer about the picture.
       const answered = typeof (error as any)?.data === 'number';
       return { wuid: jid, profilePictureUrl: null, lookupFailed: !answered };
+    }
+  }
+
+  /**
+   * LOGICFY (2026-12-09): usernames a message carries, passed to the inbox (see
+   * ChatwootService.noteWhatsAppUsername). A group message names its sender's username; a
+   * 1:1 message the business sent names the customer's. A customer's own 1:1 message does
+   * not carry it. Read before anything rewrites the key's JIDs. Paced and deduplicated by
+   * the contact sync queue; nothing reaches the inbox unless the username is new.
+   */
+  private noteWhatsAppUsernames(key: any) {
+    if (!key) return;
+    const notes: [string[], unknown][] = [];
+    if (key.participantUsername) notes.push([[key.participant, key.participantAlt], key.participantUsername]);
+    if (key.fromMe && key.remoteJidUsername && !isJidGroup(key.remoteJid)) {
+      notes.push([[key.remoteJid, key.remoteJidAlt], key.remoteJidUsername]);
+    }
+    this.queueWhatsAppUsernames(notes);
+  }
+
+  private queueWhatsAppUsernames(notes: [(string | undefined)[], unknown][]) {
+    if (!notes.length || !this.configService.get<Chatwoot>('CHATWOOT').ENABLED || !this.localChatwoot?.enabled) return;
+    const instance = { instanceName: this.instance.name, instanceId: this.instance.id };
+    for (const [jids, username] of notes) {
+      const known = jids.filter((jid): jid is string => typeof jid === 'string' && jid.includes('@'));
+      if (!known.length || typeof username !== 'string' || !username) continue;
+      chatwootContactSyncQueue.add(`${instance.instanceName}:username:${known[0]}`, () =>
+        this.chatwootService.noteWhatsAppUsername(instance, known, username),
+      );
+    }
+  }
+
+  /**
+   * LOGICFY (2026-12-09): a contact's WhatsApp username, asked of WhatsApp directly (a USync
+   * username query, Baileys 7.0.2). Used for customers whose number is hidden, whose messages
+   * do not carry the sender's username. `username: null` is WhatsApp's answer "none";
+   * `lookupFailed` means we could not ask (timeout, closed socket, error), which says nothing.
+   */
+  public async whatsappUsername(jid: string): Promise<{ username: string | null; lookupFailed: boolean }> {
+    try {
+      const query = new USyncQuery().withUsernameProtocol().withUser(new USyncUser().withId(jid));
+      let timer: NodeJS.Timeout | undefined;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('username lookup timed out')), USERNAME_LOOKUP_TIMEOUT_MS);
+      });
+      const result = await Promise.race([this.client.executeUSyncQuery(query), timeout]).finally(() =>
+        clearTimeout(timer),
+      );
+      if (!result) return { username: null, lookupFailed: true };
+      const entry: any = result.list?.find((item: any) => item?.id === jid) ?? result.list?.[0];
+      const username = typeof entry?.username === 'string' && entry.username.trim() ? entry.username.trim() : null;
+      return { username, lookupFailed: false };
+    } catch (error) {
+      this.logger.verbose(`LOGICFY: username lookup for ${jid} failed: ${error}`);
+      return { username: null, lookupFailed: true };
     }
   }
 

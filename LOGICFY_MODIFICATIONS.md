@@ -1,6 +1,6 @@
 # Logicfy modifications to Evolution API
 
-_Last updated: 2026-12-09 (Baileys 7.0.0-rc.9 → 7.0.2: the `<status>` ack workaround removed, libsignal 6 log prefixes, a temporary username-arrival log, a package patch for `whatsapp-rust-bridge`). Earlier 2026-12-09 (an edit made in the WhatsApp app of one of our messages is marked `logicfy_whatsapp_app` too). Previously 2026-11-29 (the "not sent" private note is calm and says when a disconnected line was the cause). Previously 2026-11-28 (messages typed in the WhatsApp app are marked `logicfy_whatsapp_app` for the Chatwoot UI). Previously 2026-11-07 (re-pairing no longer floods Chatwoot with contact lookups). Previously 2026-11-06 (ack `<status>` stanzas and ignore `@bot` senders to end the 50-minute disconnect loop; libsignal key dumps and decrypt stack traces filtered out of the logs; whole-message logs reduced to a summary). Previously 2026-10-22 (inbox resolved by its webhook URL first, stale `nameInbox` corrected in place; 2026-10-19: name AND `Channel::Api`, wrong-inbox cache entries self-heal). Previously 2026-10-13 (typing presence relayed from Chatwoot typing events), 2026-09-04 (evening). Fork of Evolution API v2.3.7 (`jhonsanchezv88/whatsapp-api`)._
+_Last updated: 2026-12-09 (WhatsApp usernames: the inbox name follows WhatsApp's title for a hidden-number customer). Earlier 2026-12-09 (Baileys 7.0.0-rc.9 → 7.0.2: the `<status>` ack workaround removed, libsignal 6 log prefixes, a temporary username-arrival log, a package patch for `whatsapp-rust-bridge`). Earlier 2026-12-09 (an edit made in the WhatsApp app of one of our messages is marked `logicfy_whatsapp_app` too). Previously 2026-11-29 (the "not sent" private note is calm and says when a disconnected line was the cause). Previously 2026-11-28 (messages typed in the WhatsApp app are marked `logicfy_whatsapp_app` for the Chatwoot UI). Previously 2026-11-07 (re-pairing no longer floods Chatwoot with contact lookups). Previously 2026-11-06 (ack `<status>` stanzas and ignore `@bot` senders to end the 50-minute disconnect loop; libsignal key dumps and decrypt stack traces filtered out of the logs; whole-message logs reduced to a summary). Previously 2026-10-22 (inbox resolved by its webhook URL first, stale `nameInbox` corrected in place; 2026-10-19: name AND `Channel::Api`, wrong-inbox cache entries self-heal). Previously 2026-10-13 (typing presence relayed from Chatwoot typing events), 2026-09-04 (evening). Fork of Evolution API v2.3.7 (`jhonsanchezv88/whatsapp-api`)._
 
 This is the authoritative list of every change this fork carries on top of upstream
 Evolution API. **Read it before merging upstream** — these are the sites that will
@@ -263,6 +263,29 @@ tests) resolves it as CommonJS and fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`. T
 adds `require`/`default`/`main`, the same fix upstream Evolution ships for 0.5.3 with pnpm.
 Re-create it if the bridge version changes (`npx patch-package whatsapp-rust-bridge
 --exclude '^$'`; the default exclude skips `package.json`).
+
+### WhatsApp usernames in the inbox — 2026-12-09
+`src/utils/whatsappIdentity.ts` (new, the rule), `chatwoot.service.ts`
+(`rememberWhatsAppUsername`, `knownWhatsAppUsername`, `applyWhatsAppIdentity`,
+`noteWhatsAppUsername`, and a block after the contact is found in `createConversation`),
+`whatsapp.baileys.service.ts` (`whatsappUsername()` USync lookup, `noteWhatsAppUsernames` in
+`messages.upsert`, usernames from `contacts.upsert`/`update`, and the contact sync no longer
+writes a bare username as the name). Test: `npx tsx test/whatsappIdentity.test.ts`.
+
+Owner (2026-12-09): follow WhatsApp. For a customer whose number is hidden, WhatsApp's title is
+`@username` and the WhatsApp name shows as "~name"; the inbox name becomes `@username` while it
+is still automatic (empty, the ID, the WhatsApp name, the bare username, or the last name we set,
+kept in `additional_attributes.logicfy_auto_name`). A name the team typed is never replaced.
+With the number visible the name stays the WhatsApp name. The username is stored where Chatwoot
+keeps WhatsApp Cloud usernames (`social_whatsapp_user_name`, `social_profiles.whatsapp`), the
+WhatsApp name as `whatsapp_name`; the Chatwoot fork's contact panel shows both.
+
+Sources, all into one cache per gateway and JID (`<instance>:whatsappUsername-<jid>`, a day):
+group messages (`participantUsername`), the business's own 1:1 messages (`remoteJidUsername`),
+WhatsApp's contact sync, and for a hidden-number customer a USync username lookup at most once a
+day. A customer's own 1:1 message carries no username. A username learned outside a 1:1 message
+is applied to the inbox contact at once through the paced contact-sync queue. The identity step
+in `createConversation` is not awaited, so a lookup never delays a message.
 
 ### Temporary: do WhatsApp usernames arrive? — 2026-12-09
 `src/utils/usernameArrivalLog.ts` (new), `whatsapp.baileys.service.ts` (a `CB:message`

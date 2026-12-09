@@ -26,6 +26,7 @@ import { messageLogSummary } from '@utils/logRedaction';
 import { sendErrorNote } from '@utils/sendErrorNote';
 import { sendTelemetry } from '@utils/sendTelemetry';
 import { flattenTemplateMessage } from '@utils/templateMessage';
+import { contactIdentityUpdate, isPhoneHidden, normalizeUsername, WhatsAppIdentity } from '@utils/whatsappIdentity';
 import axios from 'axios';
 import { WAMessageContent, WAMessageKey } from 'baileys';
 import dayjs from 'dayjs';
@@ -40,6 +41,9 @@ import { Readable } from 'stream';
 // LOGICFY (2026-12-08): how often an existing contact's WhatsApp picture is asked for
 // again when they write (see createConversation).
 const PROFILE_PICTURE_RECHECK_SECONDS = 24 * 60 * 60;
+// LOGICFY: how long a WhatsApp username (or WhatsApp's "none") is trusted before a
+// hidden-number customer's next message asks again. Usernames can change.
+const WHATSAPP_USERNAME_RECHECK_SECONDS = 24 * 60 * 60;
 
 interface ChatwootMessage {
   messageId?: number;
@@ -439,6 +443,65 @@ export class ChatwootService {
     this.logger.info(
       `LOGICFY: contact ${contact.id} (${jid}) picture ${pictureUrl ? 'updated' : 'removed'} (WhatsApp change)`,
     );
+  }
+
+  /**
+   * LOGICFY (2026-12-09): WhatsApp usernames, so the inbox can follow WhatsApp's title for a
+   * customer whose number is hidden (see utils/whatsappIdentity.ts). One cache per gateway
+   * and JID, filled by every source: group messages (`participantUsername`), the business's
+   * own 1:1 messages (`remoteJidUsername`), WhatsApp's contact sync, and a direct lookup.
+   * Returns true when the username is new or changed.
+   */
+  public async rememberWhatsAppUsername(instance: InstanceDto, jid: string, username: string | null) {
+    const key = `${instance.instanceName}:whatsappUsername-${jid}`;
+    const known = (await this.cache.get(key)) as { username: string | null } | undefined;
+    await this.cache.set(key, { username }, WHATSAPP_USERNAME_RECHECK_SECONDS);
+    return !known || known.username !== username;
+  }
+
+  /** The username we know for `jid`; asks WhatsApp (once a day) only when `lookUp` is set. */
+  private async knownWhatsAppUsername(instance: InstanceDto, jid: string, lookUp: boolean) {
+    const key = `${instance.instanceName}:whatsappUsername-${jid}`;
+    const known = (await this.cache.get(key)) as { username: string | null } | undefined;
+    if (known) return known.username;
+    if (!lookUp) return null;
+
+    const answer = await this.waMonitor.waInstances[instance.instanceName]?.whatsappUsername?.(jid);
+    if (!answer || answer.lookupFailed) return null;
+    const username = normalizeUsername(answer.username);
+    await this.rememberWhatsAppUsername(instance, jid, username);
+    this.logger.info(`LOGICFY: username lookup for ${jid}: ${username ? 'found' : 'none'}`);
+    return username;
+  }
+
+  /** Applies the naming rule to one inbox contact; does nothing when nothing changes. */
+  public async applyWhatsAppIdentity(instance: InstanceDto, contact: any, identity: WhatsAppIdentity) {
+    if (!contact?.id) return;
+    const update = contactIdentityUpdate(contact, identity);
+    if (!update) return;
+    await this.updateContact(instance, contact.id, update);
+    if (update.name) {
+      this.logger.info(`LOGICFY: contact ${contact.id} (${contact.identifier}) named after its WhatsApp username`);
+    }
+  }
+
+  /**
+   * A username WhatsApp told us about outside a 1:1 message (a group message, the contact
+   * sync). Applied to the inbox contact at once when it is new, so the name does not wait for
+   * that customer's next message. Contacts that are not in the inbox are left alone.
+   */
+  public async noteWhatsAppUsername(instance: InstanceDto, jids: string[], rawUsername: unknown) {
+    const username = normalizeUsername(rawUsername);
+    if (!username) return;
+    for (const jid of [...new Set(jids.filter(Boolean))]) {
+      if (!(await this.rememberWhatsAppUsername(instance, jid, username))) continue;
+      const contact = jid.endsWith('@lid')
+        ? await this.findContactByIdentifier(instance, jid)
+        : jid.endsWith('@s.whatsapp.net')
+          ? await this.findContact(instance, jid.split('@')[0].split(':')[0])
+          : null;
+      await this.applyWhatsAppIdentity(instance, contact, { username });
+    }
   }
 
   public async updateContact(instance: InstanceDto, id: number, data: any) {
@@ -1052,6 +1115,24 @@ export class ChatwootService {
         if (!contact) {
           this.logger.warn(`Contact not created or found`);
           return null;
+        }
+
+        // LOGICFY (2026-12-09): the customer's WhatsApp username and name, and the inbox name
+        // WhatsApp would show (see utils/whatsappIdentity.ts). Not awaited: it may ask
+        // WhatsApp for the username, and the message must not wait for that.
+        if (!isGroup) {
+          const inboxContact = contact?.payload?.contact ?? contact?.payload ?? contact;
+          const ownUsername = body.key.fromMe ? normalizeUsername(body.key.remoteJidUsername) : null;
+          void (async () => {
+            if (ownUsername) await this.rememberWhatsAppUsername(instance, remoteJid, ownUsername);
+            const username =
+              ownUsername ||
+              (await this.knownWhatsAppUsername(instance, remoteJid, isLidOnly && isPhoneHidden(inboxContact)));
+            await this.applyWhatsAppIdentity(instance, inboxContact, {
+              username,
+              whatsappName: body.key.fromMe ? undefined : body.pushName,
+            });
+          })().catch((error) => this.logger.warn(`LOGICFY: WhatsApp identity for ${remoteJid} not applied: ${error}`));
         }
 
         const contactId = contact?.payload?.id || contact?.payload?.contact?.id || contact?.id;
