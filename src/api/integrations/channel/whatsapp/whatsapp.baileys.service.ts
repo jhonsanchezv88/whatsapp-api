@@ -943,14 +943,25 @@ export class BaileysStartupService extends ChannelStartupService {
 
     'contacts.update': async (contacts: Partial<Contact>[]) => {
       const contactsRaw: { remoteJid: string; pushName?: string; profilePicUrl?: string; instanceId: string }[] = [];
+      // LOGICFY (2026-12-09): WhatsApp tells us when a picture changes (`imgUrl: 'changed'`
+      // or 'removed', for a person or a GROUP). The new picture was only saved here; the
+      // inbox kept the old one until a message arrived after its once-a-day re-check
+      // (staging: a group's icon set from the phone never showed). Passed on below.
+      const pictureChanges: { jid: string; pictureUrl: string | null }[] = [];
       for await (const contact of contacts) {
         this.logger.debug(`Updating contact: ${JSON.stringify(contact, null, 2)}`);
+        const picture = await this.profilePicture(contact.id);
         contactsRaw.push({
           remoteJid: contact.id,
           pushName: contact?.name ?? contact?.verifiedName,
-          profilePicUrl: (await this.profilePicture(contact.id)).profilePictureUrl,
+          profilePicUrl: picture.profilePictureUrl,
           instanceId: this.instanceId,
         });
+        // A failed lookup is no answer about the picture: the inbox keeps what it has.
+        const removed = contact?.imgUrl === 'removed';
+        if (contact?.id?.includes('@') && (removed || (contact?.imgUrl === 'changed' && !picture.lookupFailed))) {
+          pictureChanges.push({ jid: contact.id, pictureUrl: removed ? null : picture.profilePictureUrl || null });
+        }
       }
 
       this.sendDataWebhook(Events.CONTACTS_UPDATE, contactsRaw);
@@ -964,6 +975,19 @@ export class BaileysStartupService extends ChannelStartupService {
           }),
         );
         await this.prismaRepository.$transaction(updateTransactions);
+      }
+
+      if (
+        this.configService.get<Chatwoot>('CHATWOOT').ENABLED &&
+        this.localChatwoot?.enabled &&
+        pictureChanges.length
+      ) {
+        const instance = { instanceName: this.instance.name, instanceId: this.instance.id };
+        for (const change of pictureChanges) {
+          this.chatwootService
+            .updateContactPicture(instance, change.jid, change.pictureUrl)
+            .catch((error) => this.logger.warn(`LOGICFY: picture change for ${change.jid} not applied: ${error}`));
+        }
       }
 
       //const usersContacts = contactsRaw.filter((c) => c.remoteJid.includes('@s.whatsapp'));

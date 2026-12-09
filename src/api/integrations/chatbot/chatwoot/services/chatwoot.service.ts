@@ -411,6 +411,36 @@ export class ChatwootService {
     }
   }
 
+  /**
+   * LOGICFY (2026-12-09): a picture WhatsApp says changed (or was removed), for a person or
+   * a group, applied to the inbox contact at once instead of at the next message after the
+   * once-a-day re-check. `pictureUrl` null removes the avatar. The re-check then starts
+   * from this answer. Contacts that are not in the inbox are left alone.
+   */
+  public async updateContactPicture(instance: InstanceDto, jid: string, pictureUrl: string | null) {
+    const byIdentifier = jid.endsWith('@g.us') || jid.endsWith('@lid');
+    const contact = byIdentifier
+      ? await this.findContactByIdentifier(instance, jid)
+      : jid.endsWith('@s.whatsapp.net')
+        ? await this.findContact(instance, jid.split('@')[0].split(':')[0])
+        : null;
+    if (!contact?.id) return;
+
+    const pictureFile = (url?: string | null) => (url || '').split('#')[0].split('?')[0].split('/').pop() || '';
+    if (pictureFile(pictureUrl) && pictureFile(pictureUrl) === pictureFile(contact.thumbnail)) return;
+    if (!pictureUrl && !contact.thumbnail) return;
+
+    await this.updateContact(instance, contact.id, pictureUrl ? { avatar_url: pictureUrl } : { avatar: null });
+    await this.cache.set(
+      `${instance.instanceName}:profilePictureChecked-${jid}`,
+      true,
+      PROFILE_PICTURE_RECHECK_SECONDS,
+    );
+    this.logger.info(
+      `LOGICFY: contact ${contact.id} (${jid}) picture ${pictureUrl ? 'updated' : 'removed'} (WhatsApp change)`,
+    );
+  }
+
   public async updateContact(instance: InstanceDto, id: number, data: any) {
     const client = await this.clientCw(instance);
 
