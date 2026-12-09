@@ -1,6 +1,6 @@
 # Logicfy modifications to Evolution API
 
-_Last updated: 2026-11-29 (the "not sent" private note is calm and says when a disconnected line was the cause). Previously 2026-11-07 (re-pairing no longer floods Chatwoot with contact lookups). Previously 2026-11-06 (ack `<status>` stanzas and ignore `@bot` senders to end the 50-minute disconnect loop; libsignal key dumps and decrypt stack traces filtered out of the logs; whole-message logs reduced to a summary). Previously 2026-10-22 (inbox resolved by its webhook URL first, stale `nameInbox` corrected in place; 2026-10-19: name AND `Channel::Api`, wrong-inbox cache entries self-heal). Previously 2026-10-13 (typing presence relayed from Chatwoot typing events), 2026-09-04 (evening). Fork of Evolution API v2.3.7 (`jhonsanchezv88/whatsapp-api`)._
+_Last updated: 2026-11-29 (the "not sent" private note is calm and says when a disconnected line was the cause). Previously 2026-11-28 (messages typed in the WhatsApp app are marked `logicfy_whatsapp_app` for the Chatwoot UI). Previously 2026-11-07 (re-pairing no longer floods Chatwoot with contact lookups). Previously 2026-11-06 (ack `<status>` stanzas and ignore `@bot` senders to end the 50-minute disconnect loop; libsignal key dumps and decrypt stack traces filtered out of the logs; whole-message logs reduced to a summary). Previously 2026-10-22 (inbox resolved by its webhook URL first, stale `nameInbox` corrected in place; 2026-10-19: name AND `Channel::Api`, wrong-inbox cache entries self-heal). Previously 2026-10-13 (typing presence relayed from Chatwoot typing events), 2026-09-04 (evening). Fork of Evolution API v2.3.7 (`jhonsanchezv88/whatsapp-api`)._
 
 This is the authoritative list of every change this fork carries on top of upstream
 Evolution API. **Read it before merging upstream** — these are the sites that will
@@ -145,6 +145,23 @@ socket (`client.presenceSubscribe` + `client.sendPresenceUpdate`), **not** throu
 `sendPresence()`, which awaits its `delay` and would hold the webhook request open.
 Private-note typing is ignored. Errors are logged, never thrown. Upstream has no
 handler for these events; the early return used to swallow them.
+
+### Mark messages typed in the WhatsApp app — 2026-11-28
+`chatwoot.service.ts` — `eventWhatsapp` (`messages.upsert` / `send.message` branch),
+`createMessage()`, `sendData()`, `whatsappAppAttributes()`.
+
+This integration posts to Chatwoot with the logicfy AI bot user's token, so a message the
+business typed in WhatsApp (phone app, WhatsApp Web, desktop) showed in Chatwoot as
+"Sent by: logicfy AI Agent", exactly like the AI's own messages. Such messages now carry
+`content_attributes.logicfy_whatsapp_app: true`, and the logicfy Chatwoot fork draws them
+as WhatsApp-app messages (green bubble, WhatsApp icon, "WhatsApp app" label).
+
+The flag is set only for `messages.upsert` with `key.fromMe`. Baileys runs with
+`emitOwnEvents: false`, so this instance's own sends (the AI's via `/message/send*`, and
+replies typed in Chatwoot) never come back as an upsert: they arrive as `send.message` or
+not at all. Display only — logicfy's backend still tells a person from an AI echo by the
+`WAID:` source_id. If `emitOwnEvents` is ever turned on, this flag would mark the AI's
+messages too: revisit it then.
 
 ## 3. Latency & logging
 
