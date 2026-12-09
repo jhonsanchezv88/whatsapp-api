@@ -1,13 +1,16 @@
 /* Run with: npx tsx test/baileysStanzaFixes.test.ts
  * Uses a real Baileys socket with its websocket stubbed as open. An ack is logged before it
- * is written, so the "sent ack" log line is what these tests read. */
+ * is written, so the "sent ack" log line is what these tests read.
+ *
+ * Since the Baileys 7.0.2 upgrade (2026-12-09) the <status> tests guard Baileys' own handling:
+ * our workaround for it was removed, so if a later Baileys drops it, these fail. */
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 
-import makeWASocket, { initAuthCreds } from 'baileys';
+import makeWASocket, { initAuthCreds, isJidBroadcast } from 'baileys';
 import P from 'pino';
 
-import { ackStatusStanzas, isUnsupportedSender } from '../src/utils/baileysStanzaFixes';
+import { isUnsupportedSender } from '../src/utils/baileysStanzaFixes';
 
 const sockets: any[] = [];
 
@@ -40,9 +43,10 @@ function makeSocket(shouldIgnoreJid: (jid: string) => boolean = () => false, ope
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
 
+// The shape WhatsApp sends (WhiskeySockets/Baileys#2958), with nothing to decrypt.
 const statusStanza = (offline: string | undefined) => ({
   tag: 'status',
-  attrs: { id: '3A20', from: '5511999999999@s.whatsapp.net', type: 'media', ...(offline ? { offline } : {}) },
+  attrs: { id: '3A20', from: 'status@broadcast', participant: '100@lid', type: 'media', ...(offline ? { offline } : {}) },
 });
 const botStanza = { tag: 'message', attrs: { id: 'BOT1', from: '180705@bot', type: 'text', offline: '1' } };
 // An offline customer message with nothing to decrypt: Baileys acks it once a working queue reaches it.
@@ -58,44 +62,26 @@ after(() => {
   }
 });
 
-test('control: stock Baileys never acks a <status> stanza', async () => {
-  const { sock, sentAcks } = makeSocket();
-  sock.ws.emit('CB:status', statusStanza(undefined));
-  await settle();
-  assert.deepEqual(sentAcks(), []);
-});
-
-for (const offline of [undefined, '1']) {
-  test(`a <status> stanza gets a plain ack (offline=${offline})`, async () => {
-    const { sock, sentAcks } = makeSocket();
-    ackStatusStanzas(sock, () => undefined);
-    sock.ws.emit('CB:status', statusStanza(offline));
-    await settle();
-    assert.deepEqual(sentAcks(), [
-      { id: '3A20', to: '5511999999999@s.whatsapp.net', class: 'status', type: 'media' },
-    ]);
-  });
+// readStatus off: our shouldIgnoreJid ignores broadcasts, so Baileys answers with the same
+// NACK 500 that ignored group messages get. readStatus on: Baileys handles it as a message.
+const ignoreRules: [string, (jid: string) => boolean][] = [
+  ['statuses ignored', (jid) => isJidBroadcast(jid)],
+  ['statuses read', () => false],
+];
+for (const [rule, shouldIgnoreJid] of ignoreRules) {
+  for (const offline of [undefined, '1']) {
+    test(`Baileys acks a <status> stanza exactly once (${rule}, offline=${offline})`, async () => {
+      const { sock, sentAcks } = makeSocket(shouldIgnoreJid);
+      sock.ws.emit('CB:status', statusStanza(offline));
+      await settle();
+      const acks = sentAcks();
+      assert.equal(acks.length, 1);
+      assert.equal(acks[0].id, '3A20');
+      assert.equal(acks[0].class, 'status');
+      assert.equal(acks[0].to, 'status@broadcast');
+    });
+  }
 }
-
-test('a failed ack reaches the error handler instead of crashing the process', async () => {
-  const { sock } = makeSocket(undefined, false);
-  const errors: unknown[] = [];
-  ackStatusStanzas(sock, (error) => errors.push(error));
-  sock.ws.emit('CB:status', statusStanza(undefined));
-  await settle();
-  assert.equal(errors.length, 1, 'the socket is closed here, so the send fails');
-});
-
-test('control: a @bot message throws and kills the offline queue', async () => {
-  const { sock, lines, sentAcks } = makeSocket();
-  sock.ws.emit('CB:message', botStanza);
-  await settle();
-  sock.ws.emit('CB:receipt', laterStanza);
-  await settle();
-  assert.deepEqual(sentAcks(), [], 'neither the bot message nor the node after it was handled');
-  const failure = lines.find((line) => /processing offline nodes/.test(line.msg ?? ''));
-  assert.ok(failure, 'expected the same log line production shows');
-});
 
 test('with @bot ignored, its message is answered and the queue keeps running', async () => {
   const { sock, lines, sentAcks } = makeSocket(isUnsupportedSender);
@@ -107,7 +93,7 @@ test('with @bot ignored, its message is answered and the queue keeps running', a
   assert.equal(acks[0].id, 'BOT1');
   assert.equal(acks[0].error, '500', 'same NACK that ignored group messages get');
   assert.ok(acks.some((ack: any) => ack.id === 'NEXT'), 'the next offline node was processed');
-  assert.ok(!lines.some((line) => /processing offline nodes/.test(line.msg ?? '')));
+  assert.ok(!lines.some((line) => /processing offline nodes|error in handling message/.test(line.msg ?? '')));
 });
 
 test('only @bot senders are treated as unsupported', () => {

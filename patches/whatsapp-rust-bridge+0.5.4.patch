@@ -1,0 +1,24 @@
+diff --git a/node_modules/whatsapp-rust-bridge/package.json b/node_modules/whatsapp-rust-bridge/package.json
+index 5739f7b..d179c54 100644
+--- a/node_modules/whatsapp-rust-bridge/package.json
++++ b/node_modules/whatsapp-rust-bridge/package.json
+@@ -16,8 +16,10 @@
+     ],
+     "exports": {
+         ".": {
++            "types": "./dist/index.d.ts",
+             "import": "./dist/index.js",
+-            "types": "./dist/index.d.ts"
++            "require": "./dist/index.js",
++            "default": "./dist/index.js"
+         }
+     },
+     "scripts": {
+@@ -41,5 +43,6 @@
+         "sharp": "^0.34.5",
+         "typescript": "^5.9.3"
+     },
+-    "private": false
++    "private": false,
++    "main": "./dist/index.js"
+ }

@@ -1,6 +1,6 @@
 # Logicfy modifications to Evolution API
 
-_Last updated: 2026-12-09 (an edit made in the WhatsApp app of one of our messages is marked `logicfy_whatsapp_app` too). Previously 2026-11-29 (the "not sent" private note is calm and says when a disconnected line was the cause). Previously 2026-11-28 (messages typed in the WhatsApp app are marked `logicfy_whatsapp_app` for the Chatwoot UI). Previously 2026-11-07 (re-pairing no longer floods Chatwoot with contact lookups). Previously 2026-11-06 (ack `<status>` stanzas and ignore `@bot` senders to end the 50-minute disconnect loop; libsignal key dumps and decrypt stack traces filtered out of the logs; whole-message logs reduced to a summary). Previously 2026-10-22 (inbox resolved by its webhook URL first, stale `nameInbox` corrected in place; 2026-10-19: name AND `Channel::Api`, wrong-inbox cache entries self-heal). Previously 2026-10-13 (typing presence relayed from Chatwoot typing events), 2026-09-04 (evening). Fork of Evolution API v2.3.7 (`jhonsanchezv88/whatsapp-api`)._
+_Last updated: 2026-12-09 (Baileys 7.0.0-rc.9 → 7.0.2: the `<status>` ack workaround removed, libsignal 6 log prefixes, a temporary username-arrival log, a package patch for `whatsapp-rust-bridge`). Earlier 2026-12-09 (an edit made in the WhatsApp app of one of our messages is marked `logicfy_whatsapp_app` too). Previously 2026-11-29 (the "not sent" private note is calm and says when a disconnected line was the cause). Previously 2026-11-28 (messages typed in the WhatsApp app are marked `logicfy_whatsapp_app` for the Chatwoot UI). Previously 2026-11-07 (re-pairing no longer floods Chatwoot with contact lookups). Previously 2026-11-06 (ack `<status>` stanzas and ignore `@bot` senders to end the 50-minute disconnect loop; libsignal key dumps and decrypt stack traces filtered out of the logs; whole-message logs reduced to a summary). Previously 2026-10-22 (inbox resolved by its webhook URL first, stale `nameInbox` corrected in place; 2026-10-19: name AND `Channel::Api`, wrong-inbox cache entries self-heal). Previously 2026-10-13 (typing presence relayed from Chatwoot typing events), 2026-09-04 (evening). Fork of Evolution API v2.3.7 (`jhonsanchezv88/whatsapp-api`)._
 
 This is the authoritative list of every change this fork carries on top of upstream
 Evolution API. **Read it before merging upstream** — these are the sites that will
@@ -196,35 +196,38 @@ logs/sec limit and dropped other instances' lines.
 dumps are dropped, and decrypt failures become one line a minute at most,
 `[libsignal] decrypt failures: N messages; session attempts by address: <addr>=<n>`. We
 patch `console` rather than libsignal so the fix survives `npm ci` and Baileys upgrades;
-if libsignal rewords these lines the test fails. **Bad MAC and `No matching sessions` no
+if libsignal rewords these lines the test fails. libsignal 6.x (Baileys 7.0.2) prints
+`Closing session` etc. with no colon and no entry, so the prefixes match both spellings; the
+lines are still dropped because there is one per re-key. **Bad MAC and `No matching sessions` no
 longer appear in the logs by those words: search for `[libsignal] decrypt failures`.**
 
 `messageLogSummary()` replaces the five sites that logged a whole message, which printed
 customer text, `messageSecret` and `mediaKey`. A summary keeps id, JIDs, fromMe, category,
 type, timestamp, stub reason and retry count, so a message can still be followed by id.
 
-### Stop the 50-minute disconnect loop — 2026-11-06
-`src/utils/baileysStanzaFixes.ts` (new), `whatsapp.baileys.service.ts` (`shouldIgnoreJid`,
-just after `eventHandler()`). Test: `npx tsx test/baileysStanzaFixes.test.ts` (real Baileys
-socket, with controls that show both bugs without the fix).
+### Stop the 50-minute disconnect loop — 2026-11-06, trimmed 2026-12-09
+`src/utils/baileysStanzaFixes.ts`, `whatsapp.baileys.service.ts` (`shouldIgnoreJid`). Test:
+`npx tsx test/baileysStanzaFixes.test.ts` (real Baileys socket).
 
 WhatsApp waits 50 minutes for an ack, ends the stream naming the stanza
 (`<stream:error><ack class=… type=… id=…/>`), and redelivers it on reconnect. Two stanzas
-in Baileys 7.0.0-rc.9 never get that ack:
+in Baileys 7.0.0-rc.9 never got that ack:
 
-- **`<status>`**: contacts' statuses, now sent to some accounts as a top-level stanza with
-  no handler in Baileys. `ackStatusStanzas()` sends a plain ack. A NACK would leave it
-  pending. Upstream: WhiskeySockets/Baileys#2858, open PRs #2866 and #2883.
+- **`<status>`**: contacts' statuses, now sent to some accounts as a top-level stanza
+  (`<status from="status@broadcast" participant=…>`). We used to ack it ourselves
+  (`ackStatusStanzas`). **Removed with the Baileys 7.0.2 upgrade (2026-12-09):** Baileys
+  handles `CB:status` itself (WhiskeySockets/Baileys#2958, closes #2858), and our handler
+  would have answered every status twice. With `readStatus` off our `shouldIgnoreJid`
+  ignores broadcasts, so Baileys answers with `<ack class="status" error="500">`, the same
+  NACK ignored group messages and old-style `<message from="status@broadcast">` statuses
+  have always had without stream errors. The tests now check Baileys' own behavior, so a
+  future Baileys that loses this fails there. **After the upgrade deploys, watch for
+  `Stream Errored (ack)` with `class="status"`;** if it comes back, the NACK is the suspect.
 - **Messages from a Meta AI `@bot` JID**: `decodeMessageNode` throws `Unknown message type`
-  before any ack. In the offline queue the throw also leaves `isProcessing` true, so no
-  later offline node runs on that connection. `isUnsupportedSender()` makes
-  `shouldIgnoreJid` answer them first, with the same NACK 500 that ignored group messages
-  get, which causes no stream errors in production today.
-
-**On upgrading Baileys:** if the new version handles `CB:status`, delete `ackStatusStanzas`
-or each status is acked twice. Keep the `@bot` rule until `decodeMessageNode` accepts them.
-We ack directly rather than through Baileys' offline queue, because that queue is internal
-and routing through it would mean patching `node_modules`.
+  before any ack. In rc.9 the throw also left the offline queue stuck. 7.0.2 NACKs them and
+  keeps the queue going, but still cannot decode them, so `isUnsupportedSender()` stays: it
+  answers them through `shouldIgnoreJid` with the same NACK 500, and Baileys no longer logs
+  the whole stanza as `error in handling message`.
 
 ### Pace the contact sync to Chatwoot — 2026-11-07
 `src/utils/pacedTaskQueue.ts` (new), `whatsapp.baileys.service.ts` (`contacts.upsert`). Test:
@@ -237,6 +240,40 @@ for every contact at once inside `Promise.all`. When a large account re-paired i
 failed. Now one queue per gateway handles one contact at a time with a 250ms pause. It is not
 awaited, because `messaging-history.set` calls this handler. The queue lives in memory, so a restart
 abandons what is left; the sync is only a name and avatar refresh, so that is acceptable.
+
+### Baileys 7.0.2 and the `whatsapp-rust-bridge` patch — 2026-12-09
+`package.json` (`baileys` 7.0.2, `jimp` ~1.6.1, `patch-package` + `postinstall`),
+`patches/whatsapp-rust-bridge+0.5.4.patch`, `Dockerfile` (copies `patches/` before
+`npm ci`).
+
+Upgraded from 7.0.0-rc.9 for WhatsApp usernames (`key.participantUsername`,
+`key.remoteJidUsername`, `Contact.username`, `USyncQuery.withUsernameProtocol()`) and the
+fixes since rc.9. 7.0.2 rather than 7.1/7.2: 7.1 restructured the package (new core and
+proto packages, libsignal 7) and 7.2 maps stream error 516 to 401, which our gateway reads
+as "logged out". `jimp` moved 1.6.0 → 1.6.1 only because Baileys 7.0.2 needs ≥ 1.6.1.
+
+Sessions survive: Signal sessions, sender keys and creds made on rc.9 were resumed on 7.0.2
+(both directions of a chat and a group), and the reverse, so a rollback to rc.9 is safe.
+7.0.2 adds an `identity-key` key type, which our Prisma/Redis/file stores save like any
+other key.
+
+Baileys 7.x imports `whatsapp-rust-bridge`, whose `package.json` only exports an `import`
+entry. `node dist/main` (production) loads it fine, but tsx (`npm start`, `dev:server`, the
+tests) resolves it as CommonJS and fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`. The patch
+adds `require`/`default`/`main`, the same fix upstream Evolution ships for 0.5.3 with pnpm.
+Re-create it if the bridge version changes (`npx patch-package whatsapp-rust-bridge
+--exclude '^$'`; the default exclude skips `package.json`).
+
+### Temporary: do WhatsApp usernames arrive? — 2026-12-09
+`src/utils/usernameArrivalLog.ts` (new), `whatsapp.baileys.service.ts` (a `CB:message`
+listener after `eventHandler()`). Test: `npx tsx test/usernameArrivalLog.test.ts`.
+
+Every 10 minutes per gateway process, one WARN line:
+`[usernames] 1:1 messages: N (with a username attribute: M); group messages: … ;
+attributes seen: participant_username=…`. It counts incoming `<message>` stanzas from
+people and groups and records attribute **names** containing "username", never values. A
+Baileys issue from August 2026 showed the username fields undefined; this says whether
+WhatsApp sends them to our numbers, and under which name. Remove it once answered.
 
 ## 4. Configuration
 

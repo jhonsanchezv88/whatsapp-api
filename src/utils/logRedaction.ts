@@ -14,9 +14,10 @@
  */
 
 const SESSION_DUMP_PREFIXES = [
-  'Closing session:',
-  'Opening session:',
-  'Removing old closed session:',
+  // libsignal 2.x printed these with a colon and the whole entry; 6.x without either.
+  'Closing session',
+  'Opening session',
+  'Removing old closed session',
   'Session already closed',
   'Session already open',
 ];

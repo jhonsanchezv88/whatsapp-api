@@ -81,7 +81,7 @@ import ffmpegPath from '@ffmpeg-installer/ffmpeg';
 import { Boom } from '@hapi/boom';
 import { createId as cuid } from '@paralleldrive/cuid2';
 import { Instance, Message } from '@prisma/client';
-import { ackStatusStanzas, isUnsupportedSender } from '@utils/baileysStanzaFixes';
+import { isUnsupportedSender } from '@utils/baileysStanzaFixes';
 import { createJid } from '@utils/createJid';
 import { fetchLatestWaWebVersion } from '@utils/fetchLatestWaWebVersion';
 import { messageLogSummary } from '@utils/logRedaction';
@@ -93,6 +93,7 @@ import { sendTelemetry } from '@utils/sendTelemetry';
 import useMultiFileAuthStatePrisma from '@utils/use-multi-file-auth-state-prisma';
 import { AuthStateProvider } from '@utils/use-multi-file-auth-state-provider-files';
 import { useMultiFileAuthStateRedisDb } from '@utils/use-multi-file-auth-state-redis-db';
+import { usernameArrivalCounter } from '@utils/usernameArrivalLog';
 import axios from 'axios';
 import makeWASocket, {
   AnyMessageContent,
@@ -723,7 +724,9 @@ export class BaileysStartupService extends ChannelStartupService {
 
     this.eventHandler();
 
-    ackStatusStanzas(this.client, (error) => this.logger.error(`Failed to ack status stanza: ${error}`));
+    // LOGICFY (temporary): counts whether WhatsApp usernames arrive; names only, never values.
+    const usernames = usernameArrivalCounter((line) => this.logger.warn(line));
+    this.client.ws.on('CB:message', (node) => usernames.count(node));
 
     this.client.ws.on('CB:call', (packet) => {
       console.log('CB:call', packet);
