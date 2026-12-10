@@ -1343,6 +1343,20 @@ export class ChatwootService {
   // AI bot user's token, so Chatwoot showed it as written by the AI. `logicfy_whatsapp_app`
   // lets the Chatwoot UI draw it as a WhatsApp-app message. Display only: logicfy's backend
   // tells a human reply from an AI echo by the WAID source_id, not by this attribute.
+  // LOGICFY (2026-12-10): a GIF sent from WhatsApp's GIF keyboard (or a video sent "as GIF").
+  // The video can sit inside the disappearing-message or view-once wrappers.
+  private isGifMessage(messageBody: any): boolean {
+    const message = messageBody?.message;
+    if (!message) return false;
+    const video =
+      message.videoMessage ||
+      message.ephemeralMessage?.message?.videoMessage ||
+      message.viewOnceMessage?.message?.videoMessage ||
+      message.viewOnceMessageV2?.message?.videoMessage ||
+      message.documentWithCaptionMessage?.message?.videoMessage;
+    return video?.gifPlayback === true;
+  }
+
   private whatsappAppAttributes(typedInWhatsappApp: boolean): { logicfy_whatsapp_app?: true } {
     return typedInWhatsappApp ? { logicfy_whatsapp_app: true } : {};
   }
@@ -1525,6 +1539,12 @@ export class ChatwootService {
     }
 
     Object.assign(contentAttributes, this.whatsappAppAttributes(typedInWhatsappApp));
+
+    // LOGICFY (owner, 2026-12-10): a WhatsApp GIF is an MP4 with `gifPlayback`. The inbox
+    // shows it like WhatsApp does (looping, silent, no play button or length) only when told.
+    if (this.isGifMessage(messageBody)) {
+      contentAttributes.is_gif = true;
+    }
 
     if (Object.keys(contentAttributes).length > 0) {
       data.append('content_attributes', JSON.stringify(contentAttributes));
