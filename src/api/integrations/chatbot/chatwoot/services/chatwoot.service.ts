@@ -1908,7 +1908,18 @@ export class ChatwootService {
         if (message) {
           const key = message.key as WAMessageKey;
 
-          await waInstance?.client.sendMessage(key.remoteJid, { delete: key });
+          // LOGICFY (owner, 2026-12-10): like WhatsApp, only our own message can be deleted for
+          // everyone, and only when the teammate chose "Delete for everyone". "Delete for me"
+          // (`logicfy_deleted_for_me`) and a customer's message stay on WhatsApp; the customer
+          // keeps their copy.
+          const forMe = !!body.content_attributes?.logicfy_deleted_for_me;
+          if (!forMe && key?.fromMe) {
+            await waInstance?.client.sendMessage(key.remoteJid, { delete: key });
+          } else {
+            this.logger.info(
+              `[CW.DELETE] ${forMe ? 'deleted for me' : "a customer's message"} — left on WhatsApp (${key?.id})`,
+            );
+          }
 
           await this.prismaRepository.message.deleteMany({
             where: {
