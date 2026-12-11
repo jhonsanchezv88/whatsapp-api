@@ -2446,6 +2446,9 @@ export class ChatwootService {
   }
 
   // A reaction made on WhatsApp: the customer's, or one from the business phone (fromMe).
+  // LOGICFY (owner, 2026-12-11): in a group each member's reaction is kept on its own, so it
+  // carries who reacted (`member`); without it every member's reaction replaced the last one
+  // and showed the group as the one who reacted.
   private async logicfyRecordReaction(instance: InstanceDto, body: any, reaction: any) {
     const instanceId = this.waMonitor.waInstances[instance.instanceName]?.instanceId;
     const target = await this.prismaRepository.message.findFirst({
@@ -2460,10 +2463,28 @@ export class ChatwootService {
       await chatwootRequest(this.getClientCwConfig(), {
         method: 'POST',
         url: `/api/v1/accounts/${this.provider.accountId}/conversations/${target.chatwootConversationId}/messages/${target.chatwootMessageId}/logicfy_reaction`,
-        body: { emoji: reaction?.text || '', side: body?.key?.fromMe ? 'business' : 'contact', record_only: true },
+        body: {
+          emoji: reaction?.text || '',
+          side: body?.key?.fromMe ? 'business' : 'contact',
+          record_only: true,
+          ...(await this.logicfyReactionMember(instance, body)),
+        },
       });
     } catch (error) {
       this.logger.error(`[reaction] could not record it: ${error?.message || error}`);
+    }
+  }
+
+  // { member: { id, name, phone, username } } for a group member's reaction, else {}.
+  private async logicfyReactionMember(instance: InstanceDto, body: any) {
+    const key = body?.key || {};
+    if (key.fromMe || !String(key.remoteJid || '').endsWith('@g.us') || !key.participant) return {};
+    try {
+      const { participant, phone, username, name } = await this.groupSenderInfo(instance, body);
+      return { member: { id: participant, name, phone, username } };
+    } catch (error) {
+      this.logger.verbose(`LOGICFY: reaction member lookup failed: ${error?.message}`);
+      return { member: { id: key.participant } };
     }
   }
 
@@ -2711,6 +2732,16 @@ export class ChatwootService {
   // the name from pushName, else the name this gateway last saw for that member; the
   // username when WhatsApp sends one (newer Baileys); never a LID.
   private async groupSenderLabel(instance: InstanceDto, body: any): Promise<string> {
+    const { phone, username, name } = await this.groupSenderInfo(instance, body);
+    const who = [phone || (username ? `@${username}` : ''), name].filter(Boolean);
+    return who.length ? who.join(' - ') : '~';
+  }
+
+  // LOGICFY (2026-12-11): the pieces of groupSenderLabel — also sent with a member's reaction.
+  private async groupSenderInfo(
+    instance: InstanceDto,
+    body: any,
+  ): Promise<{ participant: string; phone: string; username: string; name: string }> {
     const key = body?.key || {};
     const participant: string = key.participant || '';
     const phoneJid: string =
@@ -2750,8 +2781,7 @@ export class ChatwootService {
     }
 
     const username = typeof key.participantUsername === 'string' ? key.participantUsername.replace(/^@/, '') : '';
-    const who = [phone || (username ? `@${username}` : ''), name].filter(Boolean);
-    return who.length ? who.join(' - ') : '~';
+    return { participant, phone, username, name };
   }
 
   // A usable display name for a group member, or '' when WhatsApp gave none: Evolution
