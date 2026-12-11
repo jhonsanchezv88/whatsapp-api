@@ -22,6 +22,7 @@ import { request as chatwootRequest } from '@figuro/chatwoot-sdk/dist/core/reque
 import { Chatwoot as ChatwootModel, Contact as ContactModel, Message as MessageModel } from '@prisma/client';
 import { createJid } from '@utils/createJid';
 import i18next from '@utils/i18n';
+import { logicfyMediaInfo, logicfyMediaMaxBytes } from '@utils/logicfyMediaSize';
 import { messageLogSummary } from '@utils/logRedaction';
 import { sendErrorNote } from '@utils/sendErrorNote';
 import { sendTelemetry } from '@utils/sendTelemetry';
@@ -1405,6 +1406,11 @@ export class ChatwootService {
           ...this.getAdReferral(messageBody),
           ...this.whatsappAppAttributes(typedInWhatsappApp),
           ...linkPreview,
+          // LOGICFY (2026-12-11): a file that could not be brought into Chatwoot still arrives as
+          // a card (name, size) that says to open it on the phone. See logicfyMediaForChatwoot.
+          ...(messageBody?.logicfyFileNotBrought
+            ? { logicfy_file_not_brought: messageBody.logicfyFileNotBrought }
+            : {}),
         },
         source_reply_id: sourceReplyId ? sourceReplyId.toString() : null,
       },
@@ -1562,12 +1568,14 @@ export class ChatwootService {
       data.append('source_id', sourceId);
     }
 
+    const target = this.logicfyUploadTarget();
     const config = {
       method: 'post',
       maxBodyLength: Infinity,
-      url: `${this.provider.url}/api/v1/accounts/${this.provider.accountId}/conversations/${conversationId}/messages`,
+      url: `${target.base}/api/v1/accounts/${this.provider.accountId}/conversations/${conversationId}/messages`,
       headers: {
         api_access_token: this.provider.token,
+        ...target.headers,
         ...data.getHeaders(),
       },
       data: data,
@@ -1578,8 +1586,75 @@ export class ChatwootService {
 
       return data;
     } catch (error) {
-      this.logger.error(error);
+      this.logger.error(
+        `LOGICFY: file upload to Chatwoot failed (${error?.response?.status || error?.code || error?.message}); ` +
+          `sending the message with a "file not brought" card instead`,
+      );
+      // LOGICFY (2026-12-11): the message must not disappear with its file.
+      if (!instance || !messageBody || messageBody.logicfyFileNotBrought) return null;
+      const info = logicfyMediaInfo(messageBody.message);
+      messageBody.logicfyFileNotBrought = this.logicfyFileCard(
+        { ...info, fileName: info.fileName || fileName },
+        error?.response?.status === 413 ? 'too_large' : 'failed',
+      );
+      return this.createMessage(
+        instance,
+        conversationId,
+        content || info.fileName || fileName,
+        messageType,
+        false,
+        [],
+        messageBody,
+        sourceId,
+        quotedMsg,
+        typedInWhatsappApp,
+      );
     }
+  }
+
+  // LOGICFY (2026-12-11): uploads go over Railway's private network when this instance's
+  // Chatwoot is LOGICFY_CHATWOOT_PUBLIC_URL: the public address passes through Cloudflare, which
+  // refuses requests over 100 MB. Chatwoot runs with FORCE_SSL, so the request says it came over
+  // https, and keeps the public Host so the links Chatwoot builds stay public.
+  private logicfyUploadTarget(): { base: string; headers: Record<string, string> } {
+    const trim = (value?: string) => (value || '').trim().replace(/\/+$/, '');
+    const current = trim(this.provider.url);
+    const publicUrl = trim(process.env.LOGICFY_CHATWOOT_PUBLIC_URL);
+    const privateUrl = trim(process.env.LOGICFY_CHATWOOT_PRIVATE_URL);
+    if (!publicUrl || !privateUrl || current !== publicUrl) return { base: current, headers: {} };
+    try {
+      return { base: privateUrl, headers: { Host: new URL(publicUrl).host, 'X-Forwarded-Proto': 'https' } };
+    } catch {
+      return { base: current, headers: {} };
+    }
+  }
+
+  private logicfyFileCard(info: { fileName?: string; fileLength?: number; mimetype?: string }, reason: string) {
+    return {
+      name: info.fileName || null,
+      size: info.fileLength || null,
+      mimetype: info.mimetype || null,
+      reason,
+    };
+  }
+
+  // LOGICFY (2026-12-11): the file for Chatwoot, or why it is not coming (too large to hold in
+  // memory, or the download failed). See src/utils/logicfyMediaSize.ts.
+  private async logicfyMediaForChatwoot(waInstance: any, body: any): Promise<{ media?: any; notBrought?: any }> {
+    const info = logicfyMediaInfo(body?.message);
+    if (info.fileLength > logicfyMediaMaxBytes()) {
+      this.logger.warn(
+        `LOGICFY: ${body?.key?.id} is ${Math.round(info.fileLength / 1024 / 1024)} MB, over LOGICFY_MEDIA_MAX_MB; not downloaded`,
+      );
+      return { notBrought: this.logicfyFileCard(info, 'too_large') };
+    }
+    try {
+      const media = await waInstance?.getBase64FromMediaMessage({ message: { ...body } });
+      if (media?.base64) return { media };
+    } catch (error) {
+      this.logger.warn(`LOGICFY: media download for Chatwoot failed for ${body?.key?.id}: ${error?.message}`);
+    }
+    return { notBrought: this.logicfyFileCard(info, 'failed') };
   }
 
   public async createBotQr(
@@ -3030,15 +3105,20 @@ export class ChatwootService {
           }
         }
 
-        if (isMedia) {
-          const downloadBase64 =
-            templateMedia ??
-            (await waInstance?.getBase64FromMediaMessage({
-              message: {
-                ...body,
-              },
-            }));
+        // LOGICFY (2026-12-11): a file too large to hold, or that won't download, comes as a text
+        // message with a "file not brought" card instead of disappearing.
+        let downloadBase64: any = templateMedia;
+        if (isMedia && !downloadBase64) {
+          const got = await this.logicfyMediaForChatwoot(waInstance, body);
+          downloadBase64 = got.media;
+          if (got.notBrought) {
+            body.logicfyFileNotBrought = got.notBrought;
+            isMedia = false;
+            bodyMessage = bodyMessage || got.notBrought.name || '';
+          }
+        }
 
+        if (isMedia) {
           let nameFile: string;
           const messageBody = body?.message[body?.messageType];
           const originalFilename =

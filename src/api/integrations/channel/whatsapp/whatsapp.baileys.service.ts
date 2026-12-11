@@ -84,6 +84,7 @@ import { Instance, Message } from '@prisma/client';
 import { isUnsupportedSender } from '@utils/baileysStanzaFixes';
 import { createJid } from '@utils/createJid';
 import { fetchLatestWaWebVersion } from '@utils/fetchLatestWaWebVersion';
+import { logicfyMediaTooLarge, logicfyWebhookBase64Allowed } from '@utils/logicfyMediaSize';
 import { messageLogSummary } from '@utils/logRedaction';
 import { makeProxyAgent, makeProxyAgentUndici } from '@utils/makeProxyAgent';
 import { getOnWhatsappCache, saveOnWhatsappCache } from '@utils/onWhatsappCache';
@@ -1566,7 +1567,11 @@ export class BaileysStartupService extends ChannelStartupService {
               this.logger.warn('Video upload is disabled. Skipping video upload.');
             }
 
-            if (isMedia && !skipVideoUpload) {
+            // LOGICFY (2026-12-11): a file over LOGICFY_MEDIA_MAX_MB is never held in memory
+            // (src/utils/logicfyMediaSize.ts).
+            if (isMedia && !skipVideoUpload && logicfyMediaTooLarge(received?.message)) {
+              this.logger.warn('LOGICFY: media over LOGICFY_MEDIA_MAX_MB, not saved to S3');
+            } else if (isMedia && !skipVideoUpload) {
               if (this.configService.get<S3>('S3').ENABLE) {
                 try {
                   const message: any = received;
@@ -1618,7 +1623,7 @@ export class BaileysStartupService extends ChannelStartupService {
           }
 
           if (this.localWebhook.enabled) {
-            if (isMedia && this.localWebhook.webhookBase64) {
+            if (isMedia && this.localWebhook.webhookBase64 && logicfyWebhookBase64Allowed(received?.message)) {
               try {
                 const buffer = await downloadMediaMessage(
                   { key: received.key, message: received?.message },
@@ -2732,7 +2737,7 @@ export class BaileysStartupService extends ChannelStartupService {
       if (this.configService.get<Database>('DATABASE').SAVE_DATA.NEW_MESSAGE) {
         const msg = await this.prismaRepository.message.create({ data: messageRaw });
 
-        if (isMedia && this.configService.get<S3>('S3').ENABLE) {
+        if (isMedia && this.configService.get<S3>('S3').ENABLE && !logicfyMediaTooLarge(messageRaw?.message)) {
           try {
             if (isVideo && !this.configService.get<S3>('S3').SAVE_VIDEO) {
               throw new Error('Video upload is disabled.');
@@ -2784,7 +2789,7 @@ export class BaileysStartupService extends ChannelStartupService {
       }
 
       if (this.localWebhook.enabled) {
-        if (isMedia && this.localWebhook.webhookBase64) {
+        if (isMedia && this.localWebhook.webhookBase64 && logicfyWebhookBase64Allowed(messageRaw?.message)) {
           try {
             const buffer = await downloadMediaMessage(
               { key: messageRaw.key, message: messageRaw?.message },
