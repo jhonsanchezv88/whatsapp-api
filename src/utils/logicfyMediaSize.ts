@@ -4,7 +4,8 @@
 // base64, got 413 ten times too. WhatsApp allows files up to 2 GB, and this gateway holds a
 // whole file in memory (more than once: S3, the webhook's base64, Chatwoot), so:
 //
-// - LOGICFY_MEDIA_MAX_MB (default 200): above it the file is not downloaded at all. Chatwoot
+// - LOGICFY_MEDIA_MAX_MB (default 100, like WhatsApp Cloud's document limit — owner 2026-12-11;
+//   it was 200 for a few hours): above it the file is not downloaded at all. Chatwoot
 //   gets a message with `logicfy_file_not_brought` (name, size, type) and the dashboard shows
 //   a card saying to open it on the phone. Nothing is lost silently.
 // - LOGICFY_WEBHOOK_BASE64_MAX_MB (default 25): above it the webhook to Django is sent without
@@ -19,7 +20,7 @@ const megabytes = (value: string | undefined, fallback: number) => {
   return (Number.isFinite(parsed) && parsed > 0 ? parsed : fallback) * MB;
 };
 
-export const logicfyMediaMaxBytes = () => megabytes(process.env.LOGICFY_MEDIA_MAX_MB, 200);
+export const logicfyMediaMaxBytes = () => megabytes(process.env.LOGICFY_MEDIA_MAX_MB, 100);
 export const logicfyWebhookBase64MaxBytes = () => megabytes(process.env.LOGICFY_WEBHOOK_BASE64_MAX_MB, 25);
 
 const MEDIA_KEYS = ['documentMessage', 'imageMessage', 'videoMessage', 'audioMessage', 'stickerMessage', 'ptvMessage'];
