@@ -28,7 +28,7 @@ import { sendTelemetry } from '@utils/sendTelemetry';
 import { flattenTemplateMessage } from '@utils/templateMessage';
 import { contactIdentityUpdate, isPhoneHidden, normalizeUsername, WhatsAppIdentity } from '@utils/whatsappIdentity';
 import axios from 'axios';
-import { WAMessageContent, WAMessageKey } from 'baileys';
+import { downloadContentFromMessage, WAMessageContent, WAMessageKey } from 'baileys';
 import dayjs from 'dayjs';
 import FormData from 'form-data';
 import { Jimp, JimpMime } from 'jimp';
@@ -36,6 +36,7 @@ import { parsePhoneNumberFromString } from 'libphonenumber-js';
 import Long from 'long';
 import mimeTypes from 'mime-types';
 import path from 'path';
+import sharp from 'sharp';
 import { Readable } from 'stream';
 
 // LOGICFY (2026-12-08): how often an existing contact's WhatsApp picture is asked for
@@ -1388,6 +1389,8 @@ export class ChatwootService {
 
     const sourceReplyId = quotedMsg?.chatwootMessageId || null;
 
+    const linkPreview = await this.logicfyLinkPreview(messageBody);
+
     const message = await client.messages.create({
       accountId: this.provider.accountId,
       conversationId: conversationId,
@@ -1401,6 +1404,7 @@ export class ChatwootService {
           ...replyToIds,
           ...this.getAdReferral(messageBody),
           ...this.whatsappAppAttributes(typedInWhatsappApp),
+          ...linkPreview,
         },
         source_reply_id: sourceReplyId ? sourceReplyId.toString() : null,
       },
@@ -2378,6 +2382,90 @@ export class ChatwootService {
 
   private isInteractiveButtonMessage(messageType: string, message: any) {
     return messageType === 'interactiveMessage' && message.interactiveMessage?.nativeFlowMessage?.buttons?.length > 0;
+  }
+
+  // LOGICFY (owner, 2026-12-11): WhatsApp's link preview card. The sender's phone builds it
+  // (title, description, picture) and it travels inside the message (extendedTextMessage), so
+  // Facebook or Instagram never have to be visited — they block automated visits. The picture:
+  // the sharp one WhatsApp uploads separately (thumbnailDirectPath, media type 'thumbnail-link')
+  // when there is one, else the small one inside the message (jpegThumbnail); made at most
+  // LINK_PREVIEW_WIDTH wide and kept as a data URL (no storage to manage), dropped above
+  // LINK_PREVIEW_MAX_BYTES. Chatwoot draws it from content_attributes.logicfy_link_preview.
+  private static readonly LINK_PREVIEW_WIDTH = 480;
+  private static readonly LINK_PREVIEW_MAX_BYTES = 60_000;
+
+  private async logicfyLinkPreview(messageBody: any): Promise<{ logicfy_link_preview?: Record<string, unknown> }> {
+    const ext = messageBody?.message?.extendedTextMessage;
+    if (!ext) return {};
+    const text = (value: unknown, max: number) => (typeof value === 'string' ? value.trim().slice(0, max) : '');
+    const url = text(ext.matchedText, 2000) || text(ext.canonicalUrl, 2000);
+    const title = text(ext.title, 300);
+    const description = text(ext.description, 500);
+    if (!url || !/^https?:\/\//i.test(url) || (!title && !description && !ext.jpegThumbnail)) return {};
+
+    const preview: Record<string, unknown> = { url };
+    if (title) preview.title = title;
+    if (description) preview.description = description;
+    // previewType VIDEO (1): WhatsApp draws a play button on the picture (reels, videos).
+    if (ext.previewType === 1) preview.video = true;
+
+    try {
+      const image = await this.logicfyLinkPreviewImage(ext);
+      if (image) Object.assign(preview, image);
+    } catch (error) {
+      this.logger.verbose(`LOGICFY: link preview picture skipped: ${error?.message}`);
+    }
+    return { logicfy_link_preview: preview };
+  }
+
+  // Bytes as they reach this service: a Buffer/Uint8Array, a base64 string, or a serialized
+  // Uint8Array ({ "0": 255, "1": 216, … }) once the message went through JSON.
+  private static logicfyBytes(value: any): Buffer | null {
+    if (!value) return null;
+    if (Buffer.isBuffer(value)) return value;
+    if (value instanceof Uint8Array) return Buffer.from(value);
+    if (typeof value === 'string') return Buffer.from(value, 'base64');
+    if (typeof value === 'object') {
+      const bytes = Object.values(value).filter((byte) => typeof byte === 'number') as number[];
+      return bytes.length ? Buffer.from(bytes) : null;
+    }
+    return null;
+  }
+
+  private async logicfyLinkPreviewImage(ext: any) {
+    let source: Buffer | null = null;
+    const mediaKey = ChatwootService.logicfyBytes(ext.mediaKey);
+    if (ext.thumbnailDirectPath && mediaKey?.length) {
+      try {
+        const stream = await downloadContentFromMessage(
+          {
+            directPath: ext.thumbnailDirectPath,
+            mediaKey,
+            url: `https://mmg.whatsapp.net${ext.thumbnailDirectPath}`,
+          },
+          'thumbnail-link',
+        );
+        const chunks: Buffer[] = [];
+        for await (const chunk of stream) chunks.push(chunk as Buffer);
+        source = Buffer.concat(chunks);
+      } catch (error) {
+        this.logger.verbose(`LOGICFY: sharp link preview picture not downloaded: ${error?.message}`);
+      }
+    }
+    if (!source?.length) source = ChatwootService.logicfyBytes(ext.jpegThumbnail);
+    if (!source?.length) return null;
+
+    const { data, info } = await sharp(source)
+      .rotate()
+      .resize({ width: ChatwootService.LINK_PREVIEW_WIDTH, withoutEnlargement: true })
+      .jpeg({ quality: 72, mozjpeg: true })
+      .toBuffer({ resolveWithObject: true });
+    if (data.length > ChatwootService.LINK_PREVIEW_MAX_BYTES) return null;
+    return {
+      image: `data:image/jpeg;base64,${data.toString('base64')}`,
+      image_width: info.width,
+      image_height: info.height,
+    };
   }
 
   // LOGICFY: the click-to-WhatsApp ad context of an incoming message, shaped like the Cloud API
