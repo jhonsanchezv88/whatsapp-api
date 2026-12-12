@@ -28,13 +28,20 @@ const minioClient = (() => {
 
 const bucketName = BUCKET.BUCKET_NAME;
 
-const bucketExists = async () => {
-  if (minioClient) {
+// LOGICFY (2026-12-12): asks for this bucket only. A key limited to one bucket (Cloudflare R2's
+// bucket tokens, ours in production) may not list every bucket: the old listBuckets check then said
+// "missing", makeBucket was refused, and every start logged "S3 ERROR: Access Denied" though uploads
+// worked. null: the key cannot tell, so nothing is created.
+const bucketExists = async (): Promise<boolean | null> => {
+  if (!minioClient) return null;
+  try {
+    return await minioClient.bucketExists(bucketName);
+  } catch {
     try {
       const list = await minioClient.listBuckets();
-      return list.find((bucket) => bucket.name === bucketName);
+      return !!list.find((bucket) => bucket.name === bucketName);
     } catch {
-      return false;
+      return null;
     }
   }
 };
@@ -60,6 +67,10 @@ const createBucket = async () => {
   if (minioClient) {
     try {
       const exists = await bucketExists();
+      if (exists === null) {
+        logger.info(`S3 Bucket ${bucketName} - ON (this key cannot check the bucket; uploads will show any problem)`);
+        return true;
+      }
       if (!exists) {
         await minioClient.makeBucket(bucketName);
       }
