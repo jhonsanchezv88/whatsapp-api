@@ -22,13 +22,14 @@ import { request as chatwootRequest } from '@figuro/chatwoot-sdk/dist/core/reque
 import { Chatwoot as ChatwootModel, Contact as ContactModel, Message as MessageModel } from '@prisma/client';
 import { createJid } from '@utils/createJid';
 import i18next from '@utils/i18n';
+import { logicfyMediaInfo, logicfyMediaMaxBytes } from '@utils/logicfyMediaSize';
 import { messageLogSummary } from '@utils/logRedaction';
 import { sendErrorNote } from '@utils/sendErrorNote';
 import { sendTelemetry } from '@utils/sendTelemetry';
 import { flattenTemplateMessage } from '@utils/templateMessage';
 import { contactIdentityUpdate, isPhoneHidden, normalizeUsername, WhatsAppIdentity } from '@utils/whatsappIdentity';
 import axios from 'axios';
-import { WAMessageContent, WAMessageKey } from 'baileys';
+import { downloadContentFromMessage, WAMessageContent, WAMessageKey } from 'baileys';
 import dayjs from 'dayjs';
 import FormData from 'form-data';
 import { Jimp, JimpMime } from 'jimp';
@@ -36,6 +37,7 @@ import { parsePhoneNumberFromString } from 'libphonenumber-js';
 import Long from 'long';
 import mimeTypes from 'mime-types';
 import path from 'path';
+import sharp from 'sharp';
 import { Readable } from 'stream';
 
 // LOGICFY (2026-12-08): how often an existing contact's WhatsApp picture is asked for
@@ -1388,6 +1390,8 @@ export class ChatwootService {
 
     const sourceReplyId = quotedMsg?.chatwootMessageId || null;
 
+    const linkPreview = await this.logicfyLinkPreview(messageBody);
+
     const message = await client.messages.create({
       accountId: this.provider.accountId,
       conversationId: conversationId,
@@ -1401,6 +1405,12 @@ export class ChatwootService {
           ...replyToIds,
           ...this.getAdReferral(messageBody),
           ...this.whatsappAppAttributes(typedInWhatsappApp),
+          ...linkPreview,
+          // LOGICFY (2026-12-11): a file that could not be brought into Chatwoot still arrives as
+          // a card (name, size) that says to open it on the phone. See logicfyMediaForChatwoot.
+          ...(messageBody?.logicfyFileNotBrought
+            ? { logicfy_file_not_brought: messageBody.logicfyFileNotBrought }
+            : {}),
         },
         source_reply_id: sourceReplyId ? sourceReplyId.toString() : null,
       },
@@ -1558,12 +1568,14 @@ export class ChatwootService {
       data.append('source_id', sourceId);
     }
 
+    const target = this.logicfyUploadTarget();
     const config = {
       method: 'post',
       maxBodyLength: Infinity,
-      url: `${this.provider.url}/api/v1/accounts/${this.provider.accountId}/conversations/${conversationId}/messages`,
+      url: `${target.base}/api/v1/accounts/${this.provider.accountId}/conversations/${conversationId}/messages`,
       headers: {
         api_access_token: this.provider.token,
+        ...target.headers,
         ...data.getHeaders(),
       },
       data: data,
@@ -1574,8 +1586,75 @@ export class ChatwootService {
 
       return data;
     } catch (error) {
-      this.logger.error(error);
+      this.logger.error(
+        `LOGICFY: file upload to Chatwoot failed (${error?.response?.status || error?.code || error?.message}); ` +
+          `sending the message with a "file not brought" card instead`,
+      );
+      // LOGICFY (2026-12-11): the message must not disappear with its file.
+      if (!instance || !messageBody || messageBody.logicfyFileNotBrought) return null;
+      const info = logicfyMediaInfo(messageBody.message);
+      messageBody.logicfyFileNotBrought = this.logicfyFileCard(
+        { ...info, fileName: info.fileName || fileName },
+        error?.response?.status === 413 ? 'too_large' : 'failed',
+      );
+      return this.createMessage(
+        instance,
+        conversationId,
+        content || info.fileName || fileName,
+        messageType,
+        false,
+        [],
+        messageBody,
+        sourceId,
+        quotedMsg,
+        typedInWhatsappApp,
+      );
     }
+  }
+
+  // LOGICFY (2026-12-11): uploads go over Railway's private network when this instance's
+  // Chatwoot is LOGICFY_CHATWOOT_PUBLIC_URL: the public address passes through Cloudflare, which
+  // refuses requests over 100 MB. Chatwoot runs with FORCE_SSL, so the request says it came over
+  // https, and keeps the public Host so the links Chatwoot builds stay public.
+  private logicfyUploadTarget(): { base: string; headers: Record<string, string> } {
+    const trim = (value?: string) => (value || '').trim().replace(/\/+$/, '');
+    const current = trim(this.provider.url);
+    const publicUrl = trim(process.env.LOGICFY_CHATWOOT_PUBLIC_URL);
+    const privateUrl = trim(process.env.LOGICFY_CHATWOOT_PRIVATE_URL);
+    if (!publicUrl || !privateUrl || current !== publicUrl) return { base: current, headers: {} };
+    try {
+      return { base: privateUrl, headers: { Host: new URL(publicUrl).host, 'X-Forwarded-Proto': 'https' } };
+    } catch {
+      return { base: current, headers: {} };
+    }
+  }
+
+  private logicfyFileCard(info: { fileName?: string; fileLength?: number; mimetype?: string }, reason: string) {
+    return {
+      name: info.fileName || null,
+      size: info.fileLength || null,
+      mimetype: info.mimetype || null,
+      reason,
+    };
+  }
+
+  // LOGICFY (2026-12-11): the file for Chatwoot, or why it is not coming (too large to hold in
+  // memory, or the download failed). See src/utils/logicfyMediaSize.ts.
+  private async logicfyMediaForChatwoot(waInstance: any, body: any): Promise<{ media?: any; notBrought?: any }> {
+    const info = logicfyMediaInfo(body?.message);
+    if (info.fileLength > logicfyMediaMaxBytes()) {
+      this.logger.warn(
+        `LOGICFY: ${body?.key?.id} is ${Math.round(info.fileLength / 1024 / 1024)} MB, over LOGICFY_MEDIA_MAX_MB; not downloaded`,
+      );
+      return { notBrought: this.logicfyFileCard(info, 'too_large') };
+    }
+    try {
+      const media = await waInstance?.getBase64FromMediaMessage({ message: { ...body } });
+      if (media?.base64) return { media };
+    } catch (error) {
+      this.logger.warn(`LOGICFY: media download for Chatwoot failed for ${body?.key?.id}: ${error?.message}`);
+    }
+    return { notBrought: this.logicfyFileCard(info, 'failed') };
   }
 
   public async createBotQr(
@@ -2380,6 +2459,90 @@ export class ChatwootService {
     return messageType === 'interactiveMessage' && message.interactiveMessage?.nativeFlowMessage?.buttons?.length > 0;
   }
 
+  // LOGICFY (owner, 2026-12-11): WhatsApp's link preview card. The sender's phone builds it
+  // (title, description, picture) and it travels inside the message (extendedTextMessage), so
+  // Facebook or Instagram never have to be visited — they block automated visits. The picture:
+  // the sharp one WhatsApp uploads separately (thumbnailDirectPath, media type 'thumbnail-link')
+  // when there is one, else the small one inside the message (jpegThumbnail); made at most
+  // LINK_PREVIEW_WIDTH wide and kept as a data URL (no storage to manage), dropped above
+  // LINK_PREVIEW_MAX_BYTES. Chatwoot draws it from content_attributes.logicfy_link_preview.
+  private static readonly LINK_PREVIEW_WIDTH = 480;
+  private static readonly LINK_PREVIEW_MAX_BYTES = 60_000;
+
+  private async logicfyLinkPreview(messageBody: any): Promise<{ logicfy_link_preview?: Record<string, unknown> }> {
+    const ext = messageBody?.message?.extendedTextMessage;
+    if (!ext) return {};
+    const text = (value: unknown, max: number) => (typeof value === 'string' ? value.trim().slice(0, max) : '');
+    const url = text(ext.matchedText, 2000) || text(ext.canonicalUrl, 2000);
+    const title = text(ext.title, 300);
+    const description = text(ext.description, 500);
+    if (!url || !/^https?:\/\//i.test(url) || (!title && !description && !ext.jpegThumbnail)) return {};
+
+    const preview: Record<string, unknown> = { url };
+    if (title) preview.title = title;
+    if (description) preview.description = description;
+    // previewType VIDEO (1): WhatsApp draws a play button on the picture (reels, videos).
+    if (ext.previewType === 1) preview.video = true;
+
+    try {
+      const image = await this.logicfyLinkPreviewImage(ext);
+      if (image) Object.assign(preview, image);
+    } catch (error) {
+      this.logger.verbose(`LOGICFY: link preview picture skipped: ${error?.message}`);
+    }
+    return { logicfy_link_preview: preview };
+  }
+
+  // Bytes as they reach this service: a Buffer/Uint8Array, a base64 string, or a serialized
+  // Uint8Array ({ "0": 255, "1": 216, … }) once the message went through JSON.
+  private static logicfyBytes(value: any): Buffer | null {
+    if (!value) return null;
+    if (Buffer.isBuffer(value)) return value;
+    if (value instanceof Uint8Array) return Buffer.from(value);
+    if (typeof value === 'string') return Buffer.from(value, 'base64');
+    if (typeof value === 'object') {
+      const bytes = Object.values(value).filter((byte) => typeof byte === 'number') as number[];
+      return bytes.length ? Buffer.from(bytes) : null;
+    }
+    return null;
+  }
+
+  private async logicfyLinkPreviewImage(ext: any) {
+    let source: Buffer | null = null;
+    const mediaKey = ChatwootService.logicfyBytes(ext.mediaKey);
+    if (ext.thumbnailDirectPath && mediaKey?.length) {
+      try {
+        const stream = await downloadContentFromMessage(
+          {
+            directPath: ext.thumbnailDirectPath,
+            mediaKey,
+            url: `https://mmg.whatsapp.net${ext.thumbnailDirectPath}`,
+          },
+          'thumbnail-link',
+        );
+        const chunks: Buffer[] = [];
+        for await (const chunk of stream) chunks.push(chunk as Buffer);
+        source = Buffer.concat(chunks);
+      } catch (error) {
+        this.logger.verbose(`LOGICFY: sharp link preview picture not downloaded: ${error?.message}`);
+      }
+    }
+    if (!source?.length) source = ChatwootService.logicfyBytes(ext.jpegThumbnail);
+    if (!source?.length) return null;
+
+    const { data, info } = await sharp(source)
+      .rotate()
+      .resize({ width: ChatwootService.LINK_PREVIEW_WIDTH, withoutEnlargement: true })
+      .jpeg({ quality: 72, mozjpeg: true })
+      .toBuffer({ resolveWithObject: true });
+    if (data.length > ChatwootService.LINK_PREVIEW_MAX_BYTES) return null;
+    return {
+      image: `data:image/jpeg;base64,${data.toString('base64')}`,
+      image_width: info.width,
+      image_height: info.height,
+    };
+  }
+
   // LOGICFY: the click-to-WhatsApp ad context of an incoming message, shaped like the Cloud API
   // `referral` object so the logicfy backend reads one format for every WhatsApp provider.
   // Only explicit fields: `thumbnail` and `ctwaPayload` are bytes and do not belong in Chatwoot.
@@ -2446,6 +2609,9 @@ export class ChatwootService {
   }
 
   // A reaction made on WhatsApp: the customer's, or one from the business phone (fromMe).
+  // LOGICFY (owner, 2026-12-11): in a group each member's reaction is kept on its own, so it
+  // carries who reacted (`member`); without it every member's reaction replaced the last one
+  // and showed the group as the one who reacted.
   private async logicfyRecordReaction(instance: InstanceDto, body: any, reaction: any) {
     const instanceId = this.waMonitor.waInstances[instance.instanceName]?.instanceId;
     const target = await this.prismaRepository.message.findFirst({
@@ -2460,10 +2626,28 @@ export class ChatwootService {
       await chatwootRequest(this.getClientCwConfig(), {
         method: 'POST',
         url: `/api/v1/accounts/${this.provider.accountId}/conversations/${target.chatwootConversationId}/messages/${target.chatwootMessageId}/logicfy_reaction`,
-        body: { emoji: reaction?.text || '', side: body?.key?.fromMe ? 'business' : 'contact', record_only: true },
+        body: {
+          emoji: reaction?.text || '',
+          side: body?.key?.fromMe ? 'business' : 'contact',
+          record_only: true,
+          ...(await this.logicfyReactionMember(instance, body)),
+        },
       });
     } catch (error) {
       this.logger.error(`[reaction] could not record it: ${error?.message || error}`);
+    }
+  }
+
+  // { member: { id, name, phone, username } } for a group member's reaction, else {}.
+  private async logicfyReactionMember(instance: InstanceDto, body: any) {
+    const key = body?.key || {};
+    if (key.fromMe || !String(key.remoteJid || '').endsWith('@g.us') || !key.participant) return {};
+    try {
+      const { participant, phone, username, name } = await this.groupSenderInfo(instance, body);
+      return { member: { id: participant, name, phone, username } };
+    } catch (error) {
+      this.logger.verbose(`LOGICFY: reaction member lookup failed: ${error?.message}`);
+      return { member: { id: key.participant } };
     }
   }
 
@@ -2711,6 +2895,16 @@ export class ChatwootService {
   // the name from pushName, else the name this gateway last saw for that member; the
   // username when WhatsApp sends one (newer Baileys); never a LID.
   private async groupSenderLabel(instance: InstanceDto, body: any): Promise<string> {
+    const { phone, username, name } = await this.groupSenderInfo(instance, body);
+    const who = [phone || (username ? `@${username}` : ''), name].filter(Boolean);
+    return who.length ? who.join(' - ') : '~';
+  }
+
+  // LOGICFY (2026-12-11): the pieces of groupSenderLabel — also sent with a member's reaction.
+  private async groupSenderInfo(
+    instance: InstanceDto,
+    body: any,
+  ): Promise<{ participant: string; phone: string; username: string; name: string }> {
     const key = body?.key || {};
     const participant: string = key.participant || '';
     const phoneJid: string =
@@ -2750,8 +2944,7 @@ export class ChatwootService {
     }
 
     const username = typeof key.participantUsername === 'string' ? key.participantUsername.replace(/^@/, '') : '';
-    const who = [phone || (username ? `@${username}` : ''), name].filter(Boolean);
-    return who.length ? who.join(' - ') : '~';
+    return { participant, phone, username, name };
   }
 
   // A usable display name for a group member, or '' when WhatsApp gave none: Evolution
@@ -2912,15 +3105,20 @@ export class ChatwootService {
           }
         }
 
-        if (isMedia) {
-          const downloadBase64 =
-            templateMedia ??
-            (await waInstance?.getBase64FromMediaMessage({
-              message: {
-                ...body,
-              },
-            }));
+        // LOGICFY (2026-12-11): a file too large to hold, or that won't download, comes as a text
+        // message with a "file not brought" card instead of disappearing.
+        let downloadBase64: any = templateMedia;
+        if (isMedia && !downloadBase64) {
+          const got = await this.logicfyMediaForChatwoot(waInstance, body);
+          downloadBase64 = got.media;
+          if (got.notBrought) {
+            body.logicfyFileNotBrought = got.notBrought;
+            isMedia = false;
+            bodyMessage = bodyMessage || got.notBrought.name || '';
+          }
+        }
 
+        if (isMedia) {
           let nameFile: string;
           const messageBody = body?.message[body?.messageType];
           const originalFilename =
