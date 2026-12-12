@@ -623,6 +623,39 @@ export class ChatwootService {
     return null;
   }
 
+  /**
+   * LOGICFY (owner, 2026-12-12): the inbox contact that carries this customer's WhatsApp username.
+   * WhatsApp sometimes sends a customer's message with only their LID (always when the number is
+   * hidden behind a username), and a customer saved by phone then got a second contact and
+   * conversation (staging account 12: "UV Juan Pablo López" and "@jupalopez"; 23 pairs in
+   * production). The same person can also come by phone after a LID contact exists, with no LID
+   * in the message. The username is the link both ways: the chat app answers which contact of the
+   * inbox has it (phone contacts first). null when the username is unknown or nobody has it.
+   */
+  private async findContactByWhatsAppUsername(
+    instance: InstanceDto,
+    inboxId: number,
+    jid: string,
+    lookUp: boolean,
+    known?: string,
+  ) {
+    // Asking WhatsApp costs a query on the customer's first message, so only for a LID-only one
+    // (the number hidden); otherwise a username already learned (contact sync, earlier messages).
+    const username = known || (await this.knownWhatsAppUsername(instance, jid, lookUp));
+    if (!username) return null;
+    try {
+      const answer = (await chatwootRequest(this.getClientCwConfig(), {
+        method: 'GET',
+        url: `/api/v1/accounts/${this.provider.accountId}/logicfy/whatsapp_username_contacts`,
+        query: { username, inbox_id: inboxId },
+      })) as any;
+      return answer?.contact || null;
+    } catch (error) {
+      this.logger.warn(`LOGICFY: username contact lookup failed for ${jid}: ${error}`);
+      return null;
+    }
+  }
+
   public async findContact(instance: InstanceDto, phoneNumber: string) {
     const client = await this.clientCw(instance);
 
@@ -1069,6 +1102,22 @@ export class ChatwootService {
               phone_number: `+${chatId}`,
             })) as any;
             contact = updatedContact || lidContact;
+          }
+        }
+
+        if (!contact && !isGroup) {
+          const byUsername = await this.findContactByWhatsAppUsername(
+            instance,
+            filterInbox.id,
+            remoteJid,
+            isLidOnly,
+            body.key.fromMe ? normalizeUsername(body.key.remoteJidUsername) : undefined,
+          );
+          if (byUsername) {
+            this.logger.info(
+              `LOGICFY: ${remoteJid} has the WhatsApp username of contact ${byUsername.id} (${byUsername.identifier}): reusing it`,
+            );
+            contact = byUsername;
           }
         }
 
