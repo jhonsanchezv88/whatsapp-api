@@ -116,6 +116,7 @@ import makeWASocket, {
   getContentType,
   getDevice,
   GroupMetadata,
+  GroupParticipant,
   isJidBroadcast,
   isJidGroup,
   isJidNewsletter,
@@ -4815,6 +4816,16 @@ export class BaileysStartupService extends ChannelStartupService {
     }
   }
 
+  private logicfyMeAdmin(participants: GroupParticipant[] = []): boolean | null {
+    const user = this.client?.user;
+    const mine = [user?.id, user?.lid, user?.phoneNumber].filter(Boolean).map((jid) => jidNormalizedUser(jid));
+    if (!mine.length) return null;
+    const me = participants.find((p) =>
+      [p.id, p.lid, p.phoneNumber].some((jid) => jid && mine.includes(jidNormalizedUser(jid))),
+    );
+    return me ? !!me.admin : null;
+  }
+
   public async findGroup(id: GroupJid, reply: 'inner' | 'out' = 'out') {
     try {
       const group = await this.client.groupMetadata(id.groupJid);
@@ -4839,6 +4850,10 @@ export class BaileysStartupService extends ChannelStartupService {
         descId: group.descId,
         restrict: group.restrict,
         announce: group.announce,
+        // LOGICFY (owner, 2026-12-12): is this line's own number an admin of the group? With `announce` on
+        // ("Only admins can send messages") the chat app locks its reply box unless it is. Groups list members by
+        // LID, often without their phone, and only this connection knows its own LID. null: not found.
+        meAdmin: this.logicfyMeAdmin(group.participants),
         participants: group.participants,
         isCommunity: group.isCommunity,
         isCommunityAnnounce: group.isCommunityAnnounce,
