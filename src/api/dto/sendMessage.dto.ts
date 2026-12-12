@@ -1,3 +1,4 @@
+import { DocumentPreview } from '@utils/documentPreview';
 import { proto, WAPresence } from 'baileys';
 
 export class Quoted {
@@ -24,6 +25,8 @@ export class MediaMessage {
   fileName?: string;
   // url or base64
   media: string;
+  // LOGICFY: a document's first-page picture and page count (see utils/documentPreview.ts)
+  documentPreview?: DocumentPreview;
 }
 
 export class StatusMessage {
@@ -81,6 +84,10 @@ export class SendMediaDto extends Metadata {
   fileName?: string;
   // url or base64
   media: string;
+  // LOGICFY: set only by the Chatwoot integration; a REST body cannot carry it (the schema does
+  // not list it, and JSON cannot make the Buffer prepareMediaMessage requires).
+  // See utils/documentPreview.ts
+  documentPreview?: DocumentPreview;
 }
 
 export class SendPtvDto extends Metadata {

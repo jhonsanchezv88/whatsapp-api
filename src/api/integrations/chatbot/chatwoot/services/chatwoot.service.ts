@@ -21,6 +21,7 @@ import ChatwootClient, {
 import { request as chatwootRequest } from '@figuro/chatwoot-sdk/dist/core/request';
 import { Chatwoot as ChatwootModel, Contact as ContactModel, Message as MessageModel } from '@prisma/client';
 import { createJid } from '@utils/createJid';
+import { DocumentPreview, documentPreviewFromAttributes } from '@utils/documentPreview';
 import i18next from '@utils/i18n';
 import { logicfyMediaInfo, logicfyMediaMaxBytes } from '@utils/logicfyMediaSize';
 import { messageLogSummary } from '@utils/logRedaction';
@@ -1786,6 +1787,7 @@ export class ChatwootService {
     caption?: string,
     options?: Options,
     asSticker = false,
+    documentPreview?: DocumentPreview | null,
   ) {
     try {
       const parsedMedia = path.parse(decodeURIComponent(media));
@@ -1877,6 +1879,11 @@ export class ChatwootService {
 
       if (caption) {
         data.caption = caption;
+      }
+
+      // LOGICFY (owner, 2026-12-12): the PDF's first page and page count (utils/documentPreview.ts)
+      if (type === 'document' && documentPreview) {
+        data.documentPreview = documentPreview;
       }
 
       const mediaSendStart = Date.now();
@@ -2208,6 +2215,11 @@ export class ChatwootService {
                   options,
                   // LOGICFY: a sticker is one attachment with no text (see sendAttachment)
                   body?.content_attributes?.is_sticker === true && message.attachments.length === 1,
+                  // LOGICFY (owner, 2026-12-12): logicfy sends each file as its own message, so a
+                  // message's PDF preview belongs to its one attachment.
+                  message.attachments.length === 1
+                    ? await documentPreviewFromAttributes(body?.content_attributes)
+                    : null,
                 );
                 this.logger.info(
                   `CHATWOOT SEND: attachment sent to ${chatId} in ${Date.now() - attachmentSendStart}ms (msg=${body.id})`,
