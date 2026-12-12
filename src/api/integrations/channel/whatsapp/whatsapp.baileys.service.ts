@@ -3253,6 +3253,16 @@ export class BaileysStartupService extends ChannelStartupService {
       prepareMedia[mediaType].mimetype = mimetype;
       prepareMedia[mediaType].fileName = mediaMessage.fileName;
 
+      // LOGICFY (owner, 2026-12-12): a PDF sent from logicfy shows its first page and "N pages"
+      // on the customer's WhatsApp, like one sent from a phone (see utils/documentPreview.ts).
+      const docPreview = mediaMessage.documentPreview;
+      if (mediaMessage.mediatype === 'document' && docPreview && Buffer.isBuffer(docPreview.jpegThumbnail)) {
+        prepareMedia[mediaType].jpegThumbnail = docPreview.jpegThumbnail;
+        prepareMedia[mediaType].thumbnailWidth = docPreview.thumbnailWidth;
+        prepareMedia[mediaType].thumbnailHeight = docPreview.thumbnailHeight;
+        if (docPreview.pageCount) prepareMedia[mediaType].pageCount = docPreview.pageCount;
+      }
+
       if (mediaMessage.mediatype === 'video') {
         prepareMedia[mediaType].gifPlayback = false;
       }
