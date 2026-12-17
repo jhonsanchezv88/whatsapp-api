@@ -24,6 +24,7 @@ import { createJid } from '@utils/createJid';
 import { DocumentPreview, documentPreviewFromAttributes } from '@utils/documentPreview';
 import i18next from '@utils/i18n';
 import { logicfyMediaInfo, logicfyMediaMaxBytes } from '@utils/logicfyMediaSize';
+import { attachCardMedia, buildLogicfyRich, pickedReplyText, richPlainText } from '@utils/logicfyRich';
 import { messageLogSummary } from '@utils/logRedaction';
 import { sendErrorNote } from '@utils/sendErrorNote';
 import { sendTelemetry } from '@utils/sendTelemetry';
@@ -1461,6 +1462,8 @@ export class ChatwootService {
           ...(messageBody?.logicfyFileNotBrought
             ? { logicfy_file_not_brought: messageBody.logicfyFileNotBrought }
             : {}),
+          // LOGICFY (2026-12-17): contacts, locations, templates, lists… drawn as WhatsApp does.
+          ...(messageBody?.logicfyRich ? { logicfy_rich: messageBody.logicfyRich } : {}),
         },
         source_reply_id: sourceReplyId ? sourceReplyId.toString() : null,
       },
@@ -1584,6 +1587,10 @@ export class ChatwootService {
     data.append('message_type', messageType);
 
     data.append('attachments[]', fileStream, { filename: fileName });
+    // LOGICFY (2026-12-17): a carousel's other pictures, in card order (see logicfyRichPictures).
+    for (const extra of messageBody?.logicfyExtraFiles || []) {
+      data.append('attachments[]', extra.buffer, { filename: extra.filename, contentType: extra.mimetype });
+    }
 
     const sourceReplyId = quotedMsg?.chatwootMessageId || null;
 
@@ -1604,6 +1611,10 @@ export class ChatwootService {
     // shows it like WhatsApp does (looping, silent, no play button or length) only when told.
     if (this.isGifMessage(messageBody)) {
       contentAttributes.is_gif = true;
+    }
+
+    if (messageBody?.logicfyRich) {
+      contentAttributes.logicfy_rich = messageBody.logicfyRich;
     }
 
     if (Object.keys(contentAttributes).length > 0) {
@@ -2530,6 +2541,41 @@ export class ChatwootService {
   private static readonly LINK_PREVIEW_WIDTH = 480;
   private static readonly LINK_PREVIEW_MAX_BYTES = 60_000;
 
+  // LOGICFY (2026-12-17): the pictures of a carousel's cards (or of one product), downloaded like a
+  // photo, one per card (null when it has none, is a video, or will not download). Videos are not
+  // brought: a card shows its title, price and buttons without them.
+  private static readonly RICH_PICTURE_MAX_BYTES = 5 * 1024 * 1024;
+
+  private async logicfyRichPictures(
+    waInstance: any,
+    body: any,
+    richResult: { cardMedia: ({ kind: 'image' | 'video'; node: any } | null)[] },
+  ): Promise<({ buffer: Buffer; mimetype: string; filename: string } | null)[]> {
+    const pictures: ({ buffer: Buffer; mimetype: string; filename: string } | null)[] = [];
+    for (const [index, media] of richResult.cardMedia.entries()) {
+      if (!media || media.kind !== 'image') {
+        pictures.push(null);
+        continue;
+      }
+      try {
+        const got = await waInstance?.getBase64FromMediaMessage({
+          message: { key: body.key, message: { imageMessage: media.node } },
+        });
+        const buffer = got?.base64 ? Buffer.from(got.base64, 'base64') : null;
+        if (!buffer || buffer.length > ChatwootService.RICH_PICTURE_MAX_BYTES) {
+          pictures.push(null);
+          continue;
+        }
+        const mimetype = got.mimetype || 'image/jpeg';
+        pictures.push({ buffer, mimetype, filename: `card-${index + 1}.${mimeTypes.extension(mimetype) || 'jpg'}` });
+      } catch (error) {
+        this.logger.warn(`LOGICFY: card picture ${index + 1} not brought: ${error?.message || error}`);
+        pictures.push(null);
+      }
+    }
+    return pictures;
+  }
+
   private async logicfyLinkPreview(messageBody: any): Promise<{ logicfy_link_preview?: Record<string, unknown> }> {
     const ext = messageBody?.message?.extendedTextMessage;
     if (!ext) return {};
@@ -2771,6 +2817,13 @@ export class ChatwootService {
       contactsArrayMessage: msg.contactsArrayMessage,
       locationMessage: msg.locationMessage,
       liveLocationMessage: msg.liveLocationMessage,
+      // LOGICFY (2026-12-17): an answer picked from buttons or a list is the text picked, as
+      // WhatsApp shows it (these were dropped, or read "*List Response:* _Title_: …").
+      buttonsResponseMessage: pickedReplyText({ buttonsResponseMessage: msg.buttonsResponseMessage }) || undefined,
+      templateButtonReplyMessage:
+        pickedReplyText({ templateButtonReplyMessage: msg.templateButtonReplyMessage }) || undefined,
+      interactiveResponseMessage:
+        pickedReplyText({ interactiveResponseMessage: msg.interactiveResponseMessage }) || undefined,
       listMessage: msg.listMessage,
       listResponseMessage: msg.listResponseMessage,
       viewOnceMessageV2:
@@ -2915,6 +2968,10 @@ export class ChatwootService {
       }
 
       return formattedList;
+    }
+
+    if (typeKey === 'listResponseMessage' && pickedReplyText({ listResponseMessage: result })) {
+      return pickedReplyText({ listResponseMessage: result });
     }
 
     if (typeKey === 'listResponseMessage') {
@@ -3081,6 +3138,11 @@ export class ChatwootService {
           };
         }
 
+        // LOGICFY (owner, 2026-12-17): contacts, locations, templates, lists, buttons and product
+        // carousels keep their structure for the inbox (content_attributes.logicfy_rich), read here
+        // before the template is flattened. The text below stays for the AI and the search.
+        const richResult = buildLogicfyRich(body.message);
+
         // LOGICFY: a template from another business becomes plain text or media here. `body` is reassigned, not
         // mutated, because the caller saves this object as the raw message afterwards. Its text is already
         // formatted, so the link buttons are not mangled below.
@@ -3097,6 +3159,16 @@ export class ChatwootService {
         const originalMessage = await this.getConversationMessage(body.message);
         let bodyMessage =
           originalMessage && !isTemplateMessage ? this.whatsappToChatwootMarkdown(originalMessage) : originalMessage;
+
+        // LOGICFY (2026-12-17): a list, an old buttons message or a product read "*List Menu:* _Title_:
+        // Unknown…" or nothing at all (buttons messages were dropped as "no body message found").
+        const rebuildsText =
+          !!richResult &&
+          !isTemplateMessage &&
+          !!(body.message?.listMessage || body.message?.buttonsMessage || body.message?.productMessage);
+        if (rebuildsText) {
+          bodyMessage = this.whatsappToChatwootMarkdown(richPlainText(richResult.rich)) || bodyMessage;
+        }
 
         if (bodyMessage && bodyMessage.includes('/survey/responses/') && bodyMessage.includes('http')) {
           return;
@@ -3176,6 +3248,25 @@ export class ChatwootService {
             body.logicfyFileNotBrought = got.notBrought;
             isMedia = false;
             bodyMessage = bodyMessage || got.notBrought.name || '';
+          }
+        }
+
+        // LOGICFY (2026-12-17): a carousel's (or a product's) pictures go as further attachments of
+        // the same message; logicfy_rich says which card each one belongs to. With no header file the
+        // first picture becomes the message's file.
+        if (richResult) {
+          const pictures = await this.logicfyRichPictures(waInstance, body, richResult);
+          const start = isMedia ? 1 : 0;
+          let next = start;
+          const indexes = pictures.map((picture) => (picture ? next++ : null));
+          const files = pictures.filter(Boolean);
+          body.logicfyRich = attachCardMedia(richResult, indexes);
+          if (!isMedia && files.length) {
+            downloadBase64 = { base64: files[0].buffer.toString('base64'), mimetype: files[0].mimetype };
+            isMedia = true;
+            body.logicfyExtraFiles = files.slice(1);
+          } else {
+            body.logicfyExtraFiles = files;
           }
         }
 
