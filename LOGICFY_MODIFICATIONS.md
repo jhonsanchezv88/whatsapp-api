@@ -1,6 +1,6 @@
 # Logicfy modifications to Evolution API
 
-_Last updated: 2026-12-12 (a PDF sent from logicfy carries its first-page thumbnail and page count to WhatsApp). Earlier 2026-12-09 (WhatsApp usernames: the inbox name follows WhatsApp's title for a hidden-number customer). Earlier 2026-12-09 (Baileys 7.0.0-rc.9 → 7.0.2: the `<status>` ack workaround removed, libsignal 6 log prefixes, a temporary username-arrival log, a package patch for `whatsapp-rust-bridge`). Earlier 2026-12-09 (an edit made in the WhatsApp app of one of our messages is marked `logicfy_whatsapp_app` too). Previously 2026-11-29 (the "not sent" private note is calm and says when a disconnected line was the cause). Previously 2026-11-28 (messages typed in the WhatsApp app are marked `logicfy_whatsapp_app` for the Chatwoot UI). Previously 2026-11-07 (re-pairing no longer floods Chatwoot with contact lookups). Previously 2026-11-06 (ack `<status>` stanzas and ignore `@bot` senders to end the 50-minute disconnect loop; libsignal key dumps and decrypt stack traces filtered out of the logs; whole-message logs reduced to a summary). Previously 2026-10-22 (inbox resolved by its webhook URL first, stale `nameInbox` corrected in place; 2026-10-19: name AND `Channel::Api`, wrong-inbox cache entries self-heal). Previously 2026-10-13 (typing presence relayed from Chatwoot typing events), 2026-09-04 (evening). Fork of Evolution API v2.3.7 (`jhonsanchezv88/whatsapp-api`)._
+_Last updated: 2026-12-17 (contacts, locations, templates, lists and product carousels keep their structure for the inbox — `logicfy_rich`). Earlier 2026-12-12 (a PDF sent from logicfy carries its first-page thumbnail and page count to WhatsApp). Earlier 2026-12-09 (WhatsApp usernames: the inbox name follows WhatsApp's title for a hidden-number customer). Earlier 2026-12-09 (Baileys 7.0.0-rc.9 → 7.0.2: the `<status>` ack workaround removed, libsignal 6 log prefixes, a temporary username-arrival log, a package patch for `whatsapp-rust-bridge`). Earlier 2026-12-09 (an edit made in the WhatsApp app of one of our messages is marked `logicfy_whatsapp_app` too). Previously 2026-11-29 (the "not sent" private note is calm and says when a disconnected line was the cause). Previously 2026-11-28 (messages typed in the WhatsApp app are marked `logicfy_whatsapp_app` for the Chatwoot UI). Previously 2026-11-07 (re-pairing no longer floods Chatwoot with contact lookups). Previously 2026-11-06 (ack `<status>` stanzas and ignore `@bot` senders to end the 50-minute disconnect loop; libsignal key dumps and decrypt stack traces filtered out of the logs; whole-message logs reduced to a summary). Previously 2026-10-22 (inbox resolved by its webhook URL first, stale `nameInbox` corrected in place; 2026-10-19: name AND `Channel::Api`, wrong-inbox cache entries self-heal). Previously 2026-10-13 (typing presence relayed from Chatwoot typing events), 2026-09-04 (evening). Fork of Evolution API v2.3.7 (`jhonsanchezv88/whatsapp-api`)._
 
 This is the authoritative list of every change this fork carries on top of upstream
 Evolution API. **Read it before merging upstream** — these are the sites that will
@@ -466,3 +466,21 @@ screen already stores `content_attributes.logicfy_doc_preview = { image: "data:i
 
 **Merging upstream:** keep the `documentPreview` block right after `fileName` is set in
 `prepareMediaMessage`, and the extra argument at the Chatwoot `sendAttachment` call.
+
+## Special messages keep their structure — 2026-12-17 (`3bbbc6b0`)
+`src/utils/logicfyRich.ts` (new), `test/logicfyRich.test.ts`,
+`src/api/integrations/chatbot/chatwoot/services/chatwoot.service.ts` (`eventWhatsapp` before
+`flattenTemplateMessage`; `createMessage` / `sendData` content attributes; `logicfyRichPictures`;
+`getTypeMessage` / `getMessageContent` picked replies)
+
+Contacts, locations, other businesses' templates, interactive, list, buttons and product messages
+go to Chatwoot with `content_attributes.logicfy_rich` (their header, body, footer, buttons, list
+rows, carousel cards with title / price / buttons; a contact's name, company and numbers; a
+location's coordinates, name, address, live). The text stays as before for logicfy's AI and the
+search; lists, old buttons messages (dropped before: "no body message found") and products get
+readable text; a picked list row / button is the text picked. Card and product pictures are
+downloaded like a photo and sent as further `attachments[]` of the same message,
+`display_only_from` telling logicfy's AI to skip them. Read before the template is flattened:
+`flattenTemplateMessage` reassigns `body`, and the structure is gone after it. logicfy side:
+`docs_for_ai_context/whatsapp_rich_messages.md`.
+
