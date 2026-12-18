@@ -1,6 +1,6 @@
 # Logicfy modifications to Evolution API
 
-_Last updated: 2026-12-12 (a PDF sent from logicfy carries its first-page thumbnail and page count to WhatsApp). Earlier 2026-12-09 (WhatsApp usernames: the inbox name follows WhatsApp's title for a hidden-number customer). Earlier 2026-12-09 (Baileys 7.0.0-rc.9 → 7.0.2: the `<status>` ack workaround removed, libsignal 6 log prefixes, a temporary username-arrival log, a package patch for `whatsapp-rust-bridge`). Earlier 2026-12-09 (an edit made in the WhatsApp app of one of our messages is marked `logicfy_whatsapp_app` too). Previously 2026-11-29 (the "not sent" private note is calm and says when a disconnected line was the cause). Previously 2026-11-28 (messages typed in the WhatsApp app are marked `logicfy_whatsapp_app` for the Chatwoot UI). Previously 2026-11-07 (re-pairing no longer floods Chatwoot with contact lookups). Previously 2026-11-06 (ack `<status>` stanzas and ignore `@bot` senders to end the 50-minute disconnect loop; libsignal key dumps and decrypt stack traces filtered out of the logs; whole-message logs reduced to a summary). Previously 2026-10-22 (inbox resolved by its webhook URL first, stale `nameInbox` corrected in place; 2026-10-19: name AND `Channel::Api`, wrong-inbox cache entries self-heal). Previously 2026-10-13 (typing presence relayed from Chatwoot typing events), 2026-09-04 (evening). Fork of Evolution API v2.3.7 (`jhonsanchezv88/whatsapp-api`)._
+_Last updated: 2026-12-17 (photos and videos sent as an album reach the inbox — `associatedChildMessage` unwrapped). Earlier: 2026-12-12 (a PDF sent from logicfy carries its first-page thumbnail and page count to WhatsApp). Earlier 2026-12-09 (WhatsApp usernames: the inbox name follows WhatsApp's title for a hidden-number customer). Earlier 2026-12-09 (Baileys 7.0.0-rc.9 → 7.0.2: the `<status>` ack workaround removed, libsignal 6 log prefixes, a temporary username-arrival log, a package patch for `whatsapp-rust-bridge`). Earlier 2026-12-09 (an edit made in the WhatsApp app of one of our messages is marked `logicfy_whatsapp_app` too). Previously 2026-11-29 (the "not sent" private note is calm and says when a disconnected line was the cause). Previously 2026-11-28 (messages typed in the WhatsApp app are marked `logicfy_whatsapp_app` for the Chatwoot UI). Previously 2026-11-07 (re-pairing no longer floods Chatwoot with contact lookups). Previously 2026-11-06 (ack `<status>` stanzas and ignore `@bot` senders to end the 50-minute disconnect loop; libsignal key dumps and decrypt stack traces filtered out of the logs; whole-message logs reduced to a summary). Previously 2026-10-22 (inbox resolved by its webhook URL first, stale `nameInbox` corrected in place; 2026-10-19: name AND `Channel::Api`, wrong-inbox cache entries self-heal). Previously 2026-10-13 (typing presence relayed from Chatwoot typing events), 2026-09-04 (evening). Fork of Evolution API v2.3.7 (`jhonsanchezv88/whatsapp-api`)._
 
 This is the authoritative list of every change this fork carries on top of upstream
 Evolution API. **Read it before merging upstream** — these are the sites that will
@@ -466,3 +466,15 @@ screen already stores `content_attributes.logicfy_doc_preview = { image: "data:i
 
 **Merging upstream:** keep the `documentPreview` block right after `fileName` is set in
 `prepareMediaMessage`, and the extra argument at the Chatwoot `sendAttachment` call.
+
+## Album photos reach the inbox — 2026-12-17
+`src/api/integrations/chatbot/chatwoot/services/chatwoot.service.ts` (`eventWhatsapp`, right after the
+ephemeral unwrap), `test/albumPhotos.test.ts`
+
+Since Oct 2026 WhatsApp sends each photo/video of an album wrapped as
+`associatedChildMessage.message.imageMessage` (or `videoMessage`), after an `albumMessage` header.
+Nothing knew the wrapper, so each was dropped as "no body message found" (production, counted
+2026-12-17: 0 of 302 album photos in 14 days reached Chatwoot, from customers on 10 lines). The item
+inside is now sent like any photo. `body` is reassigned, not mutated (the caller saves the raw row).
+The `albumMessage` header has nothing to show and still sends nothing.
+

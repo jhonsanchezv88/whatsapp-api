@@ -3081,6 +3081,19 @@ export class ChatwootService {
           };
         }
 
+        // LOGICFY (owner, 2026-12-17): photos and videos sent together (an album) come one by one,
+        // each wrapped as `associatedChildMessage.message.imageMessage` (WhatsApp since Oct 2026).
+        // Nothing here knew the wrapper, so every one was dropped as "no body message found":
+        // production 2026-12-17, 0 of 302 album photos in 14 days reached the inbox, from customers on
+        // 10 lines. The photo inside is sent like any photo (the inbox groups 4+ into an album).
+        // `body` is reassigned, not mutated: the caller saves it as the raw message afterwards.
+        // The album's own header (`albumMessage`: how many photos and videos) has nothing to show.
+        const albumItem = body.message?.associatedChildMessage?.message;
+        if (albumItem) {
+          const innerType = Object.keys(albumItem).find((key) => key !== 'messageContextInfo') || body.messageType;
+          body = { ...body, message: { ...albumItem }, messageType: innerType };
+        }
+
         // LOGICFY: a template from another business becomes plain text or media here. `body` is reassigned, not
         // mutated, because the caller saves this object as the raw message afterwards. Its text is already
         // formatted, so the link buttons are not mangled below.
