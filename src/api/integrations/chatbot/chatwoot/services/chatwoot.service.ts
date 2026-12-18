@@ -3165,7 +3165,12 @@ export class ChatwootService {
         const rebuildsText =
           !!richResult &&
           !isTemplateMessage &&
-          !!(body.message?.listMessage || body.message?.buttonsMessage || body.message?.productMessage);
+          !!(
+            body.message?.listMessage ||
+            body.message?.buttonsMessage ||
+            body.message?.productMessage ||
+            body.message?.interactiveMessage
+          );
         if (rebuildsText) {
           bodyMessage = this.whatsappToChatwootMarkdown(richPlainText(richResult.rich)) || bodyMessage;
         }
@@ -3197,8 +3202,14 @@ export class ChatwootService {
 
         const reactionMessage = this.getReactionMessage(body.message);
         const isInteractiveButtonMessage = this.isInteractiveButtonMessage(body.messageType, body.message);
+        // LOGICFY (2026-12-17): only a PIX payment card takes the interactive branch below; every other
+        // interactive message is sent with its text and logicfy_rich (before, the branch took them all
+        // and sent nothing: production had 37 interactive messages, none reached the inbox).
+        const isPixPayment = (body.message?.interactiveMessage?.nativeFlowMessage?.buttons || []).some(
+          (button: any) => button?.name === 'payment_info',
+        );
 
-        if (!bodyMessage && !isMedia && !reactionMessage && !isInteractiveButtonMessage) {
+        if (!bodyMessage && !isMedia && !reactionMessage && !(isInteractiveButtonMessage && isPixPayment)) {
           this.logger.warn('no body message found');
           return;
         }
@@ -3371,7 +3382,7 @@ export class ChatwootService {
           return;
         }
 
-        if (isInteractiveButtonMessage) {
+        if (isInteractiveButtonMessage && isPixPayment) {
           const buttons = body.message.interactiveMessage.nativeFlowMessage.buttons;
           this.logger.info('is Interactive Button Message: ' + JSON.stringify(buttons));
 
